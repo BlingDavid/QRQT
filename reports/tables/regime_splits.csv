@@ -1,0 +1,12 @@
+category,regime,n_days,gross_ann_ret_pct,net_ann_ret_pct,ann_vol_pct,gross_sharpe,net_sharpe,hit_rate_pct,ann_turnover
+Walk-Forward Split,In-Sample (<= 2022-12-31),1196,2.84,-1.12,6.92,0.41,-0.16,49.5,16.4
+Walk-Forward Split,Out-of-Sample (> 2022-12-31),991,4.39,1.43,7.37,0.6,0.19,49.6,10.8
+Volatility Regime,Low VIX (< 16),725,6.63,3.2,7.09,0.94,0.45,50.6,14.2
+Volatility Regime,Normal VIX (16 - 24),1030,1.28,-2.15,7.15,0.18,-0.3,49.1,13.6
+Volatility Regime,High VIX (> 24),432,3.76,-0.04,7.16,0.53,-0.01,48.8,13.8
+Market Cycle,Pre-AI Cycle (2018-2021),945,3.82,-0.25,7.1,0.54,-0.04,50.3,17.1
+Market Cycle,Semi Bear Market (2022),251,-0.82,-4.39,6.21,-0.13,-0.71,46.6,13.9
+Market Cycle,AI Optics Boom (2023-2024),502,7.1,3.91,7.43,0.96,0.53,50.8,12.1
+Market Cycle,Maturation & Vol (2025-2026),489,1.6,-1.11,7.31,0.22,-0.15,48.5,9.4
+Catalyst Window,"Hyperscaler/Anchor Earnings [0,+2d]",522,6.68,2.66,7.17,0.93,0.37,49.2,15.6
+Catalyst Window,Non-Catalyst Days,1665,2.56,-0.79,7.12,0.36,-0.11,49.7,13.3

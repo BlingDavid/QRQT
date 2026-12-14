@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "qrqt"
+version = "0.1.0"
+description = "AI Optics Supply-Chain Lead-Lag & Relative-Value Quantitative Trading Engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26,<3.0",
+    "pandas>=2.2,<3.0",
+    "scipy>=1.13,<2.0",
+    "statsmodels>=0.14,<1.0",
+    "scikit-learn>=1.5,<2.0",
+    "pyarrow>=17.0,<21.0",
+    "pyyaml>=6.0,<7.0",
+    "pydantic>=2.7,<3.0",
+    "yfinance>=0.2.50",
+    "matplotlib>=3.9,<4.0",
+    "seaborn>=0.13,<1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2",
+    "pytest-cov>=5.0",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "jupyter>=1.0",
+]
+
+[project.scripts]
+qrqt-fetch = "qrqt.cli:fetch_data_cli"
+qrqt-research = "qrqt.cli:run_research_cli"
+qrqt-backtest = "qrqt.cli:run_backtest_cli"
+qrqt-pipeline = "qrqt.cli:run_full_pipeline_cli"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/qrqt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

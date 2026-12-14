@@ -1,0 +1,279 @@
+# Point-in-Time AI Optical Interconnect Supply-Chain Universe
+# All listing/IPO dates are strictly enforced with an additional rolling warmup
+# buffer so no instrument enters the tradable set before sufficient history exists.
+
+universe_name: ai_optics_supply_chain
+default_start_date: "2018-01-01"
+min_warmup_trading_days: 63          # ~3 months post-IPO/start before signal eligibility
+min_trailing_adv_usd: 10000000.0     # $10M 20-day trailing median dollar volume floor
+min_nominal_price_usd: 3.0           # Avoid sub-$3 penny microstructure distortion
+
+tiers:
+  transceivers_lasers:
+    description: "Lasers, Photonics & Optical Transceivers"
+  dsp_serdes:
+    description: "Optical DSPs, SerDes & High-Speed Interconnects"
+  contract_mfg:
+    description: "Optical Contract Manufacturing & Packaging"
+  networking_fiber:
+    description: "AI Networking, Switching & Optical Fiber"
+  anchors_benchmarks:
+    description: "Liquid Semiconductor Anchors, ETF Benchmarks & Vol Regime"
+  hyperscalers:
+    description: "Hyperscaler AI CapEx / Earnings Catalyst Drivers"
+
+borrow_rates_annual:
+  gc: 0.0035          # 35 bps/yr: general collateral (mega/large liquid caps & ETFs)
+  moderate: 0.0100    # 100 bps/yr: mid-cap specialized optical names
+  warm_htb: 0.0300    # 300 bps/yr: high-volatility / smaller-cap optical pure-plays
+
+spread_floor_bps:
+  mega_etf: 2.0       # 2 bps half-spread floor (NVDA, SMH, QQQ, AVGO, hyperscalers)
+  large_cap: 5.0      # 5 bps half-spread floor (ANET, MRVL, GLW, CIEN)
+  mid_optics: 8.0     # 8 bps half-spread floor (COHR, LITE, FN, CRDO)
+  small_optics: 15.0  # 15 bps half-spread floor (AAOI, ALAB early post-IPO)
+
+assets:
+  # --- Lasers, Photonics & Optical Transceivers ---
+  - ticker: COHR
+    name: "Coherent Corp."
+    tier: transceivers_lasers
+    role: tradable_optics
+    is_tradable: true
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2010-01-01"
+    borrow_tier: moderate
+    liquidity_tier: mid_optics
+    notes: "Formerly II-VI Inc. (IIVI); acquired legacy Coherent and changed ticker to COHR on 2022-07-01."
+    regime_break_date: "2022-07-01"
+
+  - ticker: LITE
+    name: "Lumentum Holdings Inc."
+    tier: transceivers_lasers
+    role: tradable_optics
+    is_tradable: true
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2015-08-04"
+    borrow_tier: moderate
+    liquidity_tier: mid_optics
+    notes: "Spun off from JDS Uniphase in Aug 2015; EML/CW lasers and optical transceivers."
+
+  - ticker: AAOI
+    name: "Applied Optoelectronics Inc."
+    tier: transceivers_lasers
+    role: tradable_optics
+    is_tradable: true
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2013-09-26"
+    borrow_tier: warm_htb
+    liquidity_tier: small_optics
+    notes: "Small-cap datacenter optical transceiver pure-play; high beta, higher borrow & spread."
+
+  # --- Optical DSPs, SerDes & High-Speed Interconnects ---
+  - ticker: CRDO
+    name: "Credo Technology Group"
+    tier: dsp_serdes
+    role: tradable_optics
+    is_tradable: true
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2022-01-27"
+    borrow_tier: moderate
+    liquidity_tier: mid_optics
+    notes: "IPO Jan 2022; Active Electrical Cables (AECs), SerDes chiplets, and optical DSPs."
+
+  - ticker: ALAB
+    name: "Astera Labs Inc."
+    tier: dsp_serdes
+    role: tradable_optics
+    is_tradable: true
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2024-03-20"
+    borrow_tier: warm_htb
+    liquidity_tier: small_optics
+    notes: "IPO Mar 2024; PCIe/CXL retimers and AI rack connectivity."
+
+  - ticker: MRVL
+    name: "Marvell Technology Inc."
+    tier: dsp_serdes
+    role: tradable_optics
+    is_tradable: true
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2010-01-01"
+    borrow_tier: gc
+    liquidity_tier: large_cap
+    notes: "Acquired Inphi (Apr 2021); market leader in PAM4 optical DSPs & custom AI ASICs."
+    regime_break_date: "2021-04-20"
+
+  - ticker: AVGO
+    name: "Broadcom Inc."
+    tier: dsp_serdes
+    role: tradable_optics
+    is_tradable: true
+    is_anchor: true
+    is_catalyst: true
+    pit_start_date: "2010-01-01"
+    borrow_tier: gc
+    liquidity_tier: mega_etf
+    notes: "Mega-cap Tomahawk/Jericho switching, optical SerDes/DSP, and custom XPUs; both DSP peer & anchor."
+
+  # --- Optical Contract Manufacturing ---
+  - ticker: FN
+    name: "Fabrinet"
+    tier: contract_mfg
+    role: tradable_optics
+    is_tradable: true
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2010-06-25"
+    borrow_tier: moderate
+    liquidity_tier: mid_optics
+    notes: "Pure-play optical transceiver/packaging contract manufacturer (key NVDA 800G/1.6T supplier)."
+
+  # --- Networking, Switching & Fiber ---
+  - ticker: ANET
+    name: "Arista Networks Inc."
+    tier: networking_fiber
+    role: tradable_optics
+    is_tradable: true
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2014-06-06"
+    borrow_tier: gc
+    liquidity_tier: large_cap
+    notes: "Hyperscale AI Ethernet switching; high optical port attach rate."
+
+  - ticker: GLW
+    name: "Corning Incorporated"
+    tier: networking_fiber
+    role: tradable_optics
+    is_tradable: true
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2010-01-01"
+    borrow_tier: gc
+    liquidity_tier: large_cap
+    notes: "Optical fiber, high-density datacenter cabling, and specialty glass."
+
+  - ticker: CIEN
+    name: "Ciena Corporation"
+    tier: networking_fiber
+    role: tradable_optics
+    is_tradable: true
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2010-01-01"
+    borrow_tier: gc
+    liquidity_tier: large_cap
+    notes: "Coherent optical transport systems and datacenter interconnect (DCI)."
+
+  # --- Liquid Anchors & Benchmarks ---
+  - ticker: NVDA
+    name: "NVIDIA Corporation"
+    tier: anchors_benchmarks
+    role: anchor
+    is_tradable: false
+    is_anchor: true
+    is_catalyst: true
+    pit_start_date: "2010-01-01"
+    borrow_tier: gc
+    liquidity_tier: mega_etf
+    notes: "Primary AI cluster & InfiniBand/Spectrum-X optical transceiver demand anchor."
+
+  - ticker: TSM
+    name: "Taiwan Semiconductor Manufacturing"
+    tier: anchors_benchmarks
+    role: anchor
+    is_tradable: false
+    is_anchor: true
+    is_catalyst: true
+    pit_start_date: "2010-01-01"
+    borrow_tier: gc
+    liquidity_tier: mega_etf
+    notes: "Foundry anchor for CoWoS packaging and silicon photonics / CPO roadmap."
+
+  - ticker: SMH
+    name: "VanEck Semiconductor ETF"
+    tier: anchors_benchmarks
+    role: benchmark_hedge
+    is_tradable: false
+    is_anchor: true
+    is_catalyst: false
+    pit_start_date: "2012-01-01"
+    borrow_tier: gc
+    liquidity_tier: mega_etf
+    notes: "Semiconductor sector benchmark and liquid ETF hedge leg."
+
+  - ticker: QQQ
+    name: "Invesco QQQ Trust"
+    tier: anchors_benchmarks
+    role: benchmark_hedge
+    is_tradable: false
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2010-01-01"
+    borrow_tier: gc
+    liquidity_tier: mega_etf
+    notes: "Nasdaq-100 liquid tech/market benchmark and hedge leg."
+
+  - ticker: "^VIX"
+    name: "CBOE Volatility Index"
+    tier: anchors_benchmarks
+    role: regime_indicator
+    is_tradable: false
+    is_anchor: false
+    is_catalyst: false
+    pit_start_date: "2010-01-01"
+    borrow_tier: gc
+    liquidity_tier: mega_etf
+    notes: "Market implied-volatility regime indicator (non-tradable)."
+
+  # --- Hyperscaler CapEx / Earnings Catalyst Drivers ---
+  - ticker: MSFT
+    name: "Microsoft Corporation"
+    tier: hyperscalers
+    role: catalyst_only
+    is_tradable: false
+    is_anchor: false
+    is_catalyst: true
+    pit_start_date: "2010-01-01"
+    borrow_tier: gc
+    liquidity_tier: mega_etf
+
+  - ticker: META
+    name: "Meta Platforms Inc."
+    tier: hyperscalers
+    role: catalyst_only
+    is_tradable: false
+    is_anchor: false
+    is_catalyst: true
+    pit_start_date: "2012-05-18"
+    borrow_tier: gc
+    liquidity_tier: mega_etf
+
+  - ticker: GOOGL
+    name: "Alphabet Inc."
+    tier: hyperscalers
+    role: catalyst_only
+    is_tradable: false
+    is_anchor: false
+    is_catalyst: true
+    pit_start_date: "2010-01-01"
+    borrow_tier: gc
+    liquidity_tier: mega_etf
+
+  - ticker: AMZN
+    name: "Amazon.com Inc."
+    tier: hyperscalers
+    role: catalyst_only
+    is_tradable: false
+    is_anchor: false
+    is_catalyst: true
+    pit_start_date: "2010-01-01"
+    borrow_tier: gc
+    liquidity_tier: mega_etf
