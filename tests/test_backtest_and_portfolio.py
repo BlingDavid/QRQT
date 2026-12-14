@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
-import numpy as np
+from unittest.mock import patch
 
-from qrqt.backtest import run_backtest
+import numpy as np
+import pandas as pd
+
+from qrqt.backtest import estimate_corwin_schultz_half_spread_bps, run_backtest
+from qrqt.config import AssetSpec, ExecutionConfig, PortfolioConfig, TierSpec, UniverseConfig
+from qrqt.data import SupplyChainUniverse, YFinanceProvider, build_dataset_from_bars
 from qrqt.portfolio import construct_portfolio_weights
 from qrqt.signals import generate_signal_suite
 from tests.test_zero_lookahead import make_synthetic_dataset
@@ -107,4 +112,56 @@ def test_earnings_blackout_flat_entering_event_day() -> None:
             assert abs(bt.executed_weights.iloc[pos - 1][tkr]) < 1e-12
             # Weight held during day E (open -> close & E -> E+1) must be strictly 0
             assert abs(bt.executed_weights.iloc[pos][tkr]) < 1e-12
+
+
+def test_splits_dividends_and_yfinance_multiindex() -> None:
+    """Verify multi-split raw_close reconstruction, ex-div total returns, ADV, CS spread, and retry parsing."""
+    dates = pd.bdate_range("2024-01-02", periods=60)
+    splits = np.zeros(len(dates))
+    splits[25], splits[35] = 10.0, 4.0  # 40x cumulative forward split
+    close_sa = np.where(np.arange(len(dates)) < 45, 2.50, 2.00)  # $0.50 cash dividend on day 45
+    adj_close = np.where(np.arange(len(dates)) < 45, close_sa * 0.80, close_sa)
+    raw_df = pd.DataFrame(
+        {
+            ("Open", "TEST"): close_sa,
+            ("High", "TEST"): close_sa * 1.01,
+            ("Low", "TEST"): close_sa * 0.99,
+            ("Close", "TEST"): close_sa,
+            ("Adj Close", "TEST"): adj_close,
+            ("Volume", "TEST"): np.full(len(dates), 40_000_000.0),
+            ("Stock Splits", "TEST"): splits,
+        },
+        index=dates,
+    )
+    with patch("yfinance.download", return_value=raw_df):
+        parsed = YFinanceProvider().fetch_daily_bars(["TEST"], "2024-01-02")
+
+    df = parsed["TEST"]
+    assert np.allclose(df["raw_close"].iloc[:25], 100.0)
+    assert np.allclose(df["raw_close"].iloc[25:35], 10.0)
+    assert np.allclose(df["raw_close"].iloc[35:45], 2.50)
+    assert np.allclose(df["raw_close"].iloc[45:], 2.00)
+
+    u_cfg = UniverseConfig(
+        universe_name="audit",
+        min_warmup_trading_days=5,
+        min_trailing_adv_usd=10_000_000.0,
+        min_nominal_price_usd=3.0,
+        tiers={"t": TierSpec(description="t")},
+        borrow_rates_annual={"gc": 0.0035},
+        spread_floor_bps={"large_cap": 5.0},
+        assets=[AssetSpec(ticker="TEST", name="Test", tier="t", role="tradable_optics", is_tradable=True, pit_start_date="2020-01-01")],
+    )
+    ds = build_dataset_from_bars(SupplyChainUniverse(u_cfg), parsed)
+    assert np.allclose(ds.returns["TEST"].iloc[1:], 0.0, atol=1e-12)
+    assert np.allclose(ds.overnight_returns["TEST"].iloc[1:], 0.0, atol=1e-12)
+    assert np.allclose(ds.intraday_returns["TEST"], 0.0, atol=1e-12)
+    assert np.allclose(ds.dollar_volume["TEST"].iloc[:45], 100_000_000.0)
+    assert np.allclose(ds.dollar_volume["TEST"].iloc[45:], 80_000_000.0)
+    assert ds.pit_mask["TEST"].iloc[20:35].all() and not ds.pit_mask["TEST"].iloc[35:].any()
+    cs = estimate_corwin_schultz_half_spread_bps(ds.adj_high, ds.adj_low, window=5)["TEST"].dropna()
+    assert np.allclose(cs, cs.iloc[0], atol=1e-12)
+    bt = run_backtest(pd.DataFrame({"TEST": 1.0}, index=dates), ds, PortfolioConfig(), ExecutionConfig())
+    assert np.allclose(bt.gross_returns.iloc[2:], 0.0, atol=1e-12)
+
 
