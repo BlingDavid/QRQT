@@ -9,6 +9,7 @@ import pandas as pd
 
 from qrqt.config import ExperimentConfig, UniverseConfig
 from qrqt.data.providers import (
+    MarketDataProvider,
     ParquetCacheStore,
     adjust_ohlc_with_factor,
     build_provider,
@@ -39,37 +40,28 @@ class MarketDataset:
     intraday_interval: str = "15m"
 
     def build_earnings_window_mask(
-        self,
-        tickers: list[str],
-        days_before: int = 1,
-        days_after: int = 1,
+        self, tickers: list[str], days_before: int = 1, days_after: int = 1
     ) -> pd.DataFrame:
-        """Boolean matrix True when date t falls within [E - days_before, E + days_after]
-        of a scheduled earnings announcement date E (measured in trading days).
-        """
+        """Boolean matrix True within [E - days_before, E + days_after] trading days of earnings E."""
         idx = self.adj_close.index
         mask = pd.DataFrame(False, index=idx, columns=tickers, dtype=bool)
         if idx.empty:
             return mask
 
         for ticker in tickers:
-            dates = self.earnings_dates.get(ticker, [])
-            for edate in dates:
+            col_loc = mask.columns.get_loc(ticker)
+            for edate in self.earnings_dates.get(ticker, []):
                 ed = pd.Timestamp(edate).normalize()
                 pos = int(idx.searchsorted(ed))
-                if pos >= len(idx):
+                if pos >= len(idx) or abs((idx[pos] - ed).days) > 4:
                     continue
-                # Map weekend/holiday announcements to next trading day if within 3 cal days
-                if abs((idx[pos] - ed).days) > 4:
-                    continue
-                lo = max(0, pos - days_before)
-                hi = min(len(idx) - 1, pos + days_after)
-                mask.iloc[lo : hi + 1, mask.columns.get_loc(ticker)] = True
+                mask.iloc[max(0, pos - days_before) : min(len(idx) - 1, pos + days_after) + 1, col_loc] = True
         return mask
 
     def slice_up_to(self, cutoff: pd.Timestamp) -> MarketDataset:
         """Return a strict point-in-time truncated view containing only dates <= cutoff."""
         c = pd.Timestamp(cutoff)
+        sl = lambda obj: obj.loc[:c].copy() if obj is not None else None  # noqa: E731
         return MarketDataset(
             universe=self.universe,
             adj_open=self.adj_open.loc[:c].copy(),
@@ -85,12 +77,8 @@ class MarketDataset:
             pit_mask=self.pit_mask.loc[:c].copy(),
             vix=self.vix.loc[:c].copy(),
             earnings_dates=self.earnings_dates,
-            intraday_close=(
-                self.intraday_close.loc[:c].copy() if self.intraday_close is not None else None
-            ),
-            intraday_volume=(
-                self.intraday_volume.loc[:c].copy() if self.intraday_volume is not None else None
-            ),
+            intraday_close=sl(self.intraday_close),
+            intraday_volume=sl(self.intraday_volume),
             intraday_interval=self.intraday_interval,
         )
 
@@ -106,73 +94,40 @@ def build_dataset_from_bars(
     if not daily_bars:
         raise ValueError("daily_bars dictionary is empty.")
 
-    # Use QQQ or SMH as the master US equities trading calendar if present
     if "QQQ" in daily_bars:
         calendar = daily_bars["QQQ"].index
     elif "SMH" in daily_bars:
         calendar = daily_bars["SMH"].index
     else:
-        calendar = pd.DatetimeIndex(
-            sorted({ts for df in daily_bars.values() for ts in df.index})
-        )
+        calendar = pd.DatetimeIndex(sorted({ts for df in daily_bars.values() for ts in df.index}))
 
-    adj_open_d, adj_high_d, adj_low_d, adj_close_d = {}, {}, {}, {}
-    raw_close_d, volume_d, dollar_vol_d = {}, {}, {}
-
-    for ticker, raw_df in daily_bars.items():
-        df = adjust_ohlc_with_factor(raw_df).reindex(calendar)
-        adj_open_d[ticker] = df["adj_open"]
-        adj_high_d[ticker] = df["adj_high"]
-        adj_low_d[ticker] = df["adj_low"]
-        adj_close_d[ticker] = df["adj_close"]
-        raw_close_d[ticker] = df["raw_close"] if "raw_close" in df.columns else df["close"]
-        volume_d[ticker] = df["volume"]
-        dollar_vol_d[ticker] = df["dollar_volume"]
-
-    adj_open = pd.DataFrame(adj_open_d, index=calendar)
-    adj_high = pd.DataFrame(adj_high_d, index=calendar)
-    adj_low = pd.DataFrame(adj_low_d, index=calendar)
-    adj_close = pd.DataFrame(adj_close_d, index=calendar)
-    raw_close = pd.DataFrame(raw_close_d, index=calendar)
-    volume = pd.DataFrame(volume_d, index=calendar)
-    dollar_volume = pd.DataFrame(dollar_vol_d, index=calendar)
-
-    # Close-to-close simple returns (never forward-fill missing pre-IPO prices!)
-    returns = adj_close.pct_change(fill_method=None)
-    # Overnight return: close[t-1] -> open[t]
-    overnight_returns = (adj_open / adj_close.shift(1)) - 1.0
-    # Intraday regular-hours return: open[t] -> close[t]
-    intraday_returns = (adj_close / adj_open) - 1.0
-
-    # Replace inf values caused by bad zero prints with NaN
-    for frame in (returns, overnight_returns, intraday_returns):
-        frame.replace([np.inf, -np.inf], np.nan, inplace=True)
-
-    pit_mask = universe.build_pit_eligibility_mask(
-        adj_close=adj_close,
-        raw_close=raw_close,
-        dollar_volume=dollar_volume,
+    adjusted = {t: adjust_ohlc_with_factor(df).reindex(calendar) for t, df in daily_bars.items()}
+    panel = lambda col, fb=None: pd.DataFrame(  # noqa: E731
+        {t: df[col] if col in df.columns else df[fb] for t, df in adjusted.items()}, index=calendar
     )
 
-    if "^VIX" in adj_close.columns:
-        vix = adj_close["^VIX"].ffill()
-    else:
-        vix = pd.Series(np.nan, index=calendar, name="^VIX")
+    adj_open, adj_high, adj_low, adj_close = (
+        panel("adj_open"),
+        panel("adj_high"),
+        panel("adj_low"),
+        panel("adj_close"),
+    )
+    raw_close, volume, dollar_volume = panel("raw_close", "close"), panel("volume"), panel("dollar_volume")
 
-    intraday_close = None
-    intraday_volume = None
+    # Never forward-fill pre-IPO prices; strip inf from bad zero prints
+    returns = adj_close.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
+    overnight_returns = ((adj_open / adj_close.shift(1)) - 1.0).replace([np.inf, -np.inf], np.nan)
+    intraday_returns = ((adj_close / adj_open) - 1.0).replace([np.inf, -np.inf], np.nan)
+
+    pit_mask = universe.build_pit_eligibility_mask(adj_close, raw_close, dollar_volume)
+    vix = adj_close["^VIX"].ffill() if "^VIX" in adj_close.columns else pd.Series(np.nan, index=calendar, name="^VIX")
+
+    intraday_close = intraday_volume = None
     if intraday_bars:
-        ic = {}
-        iv = {}
-        for ticker, idf in intraday_bars.items():
-            if "close" in idf.columns:
-                ic[ticker] = idf["close"]
-            if "volume" in idf.columns:
-                iv[ticker] = idf["volume"]
-        if ic:
-            intraday_close = pd.DataFrame(ic).sort_index()
-        if iv:
-            intraday_volume = pd.DataFrame(iv).sort_index()
+        ic = {t: df["close"] for t, df in intraday_bars.items() if "close" in df.columns}
+        iv = {t: df["volume"] for t, df in intraday_bars.items() if "volume" in df.columns}
+        intraday_close = pd.DataFrame(ic).sort_index() if ic else None
+        intraday_volume = pd.DataFrame(iv).sort_index() if iv else None
 
     return MarketDataset(
         universe=universe,
@@ -204,41 +159,42 @@ def fetch_or_load_dataset(
     universe = SupplyChainUniverse(universe_cfg)
     store = ParquetCacheStore(exp_cfg.data.cache_dir)
     tickers = universe.all_tickers
+    interval = exp_cfg.data.intraday_interval
 
     daily_bars = {} if force_refresh else store.load_daily(tickers)
-    intraday_bars = (
-        {}
-        if force_refresh
-        else store.load_intraday(tickers, interval=exp_cfg.data.intraday_interval)
-    )
+    intraday_bars = {} if force_refresh else store.load_intraday(tickers, interval=interval)
     earnings = {} if force_refresh else store.load_earnings()
+
+    provider: MarketDataProvider | None = None
+
+    def _provider() -> MarketDataProvider:
+        nonlocal provider
+        if provider is None:
+            provider = build_provider(exp_cfg.data.provider)
+        return provider
 
     missing_daily = [t for t in tickers if t not in daily_bars]
     if missing_daily or force_refresh:
-        provider = build_provider(exp_cfg.data.provider)
-        fetched_daily = provider.fetch_daily_bars(
+        fetched = _provider().fetch_daily_bars(
             tickers=tickers if force_refresh else missing_daily,
             start_date=exp_cfg.data.start_date,
             end_date=exp_cfg.data.end_date,
         )
-        store.save_daily(fetched_daily)
-        daily_bars.update(fetched_daily)
+        store.save_daily(fetched)
+        daily_bars.update(fetched)
 
-    intraday_tickers = [t for t in tickers if not t.startswith("^")]
-    if (not intraday_bars) or force_refresh:
-        provider = build_provider(exp_cfg.data.provider)
-        fetched_intra = provider.fetch_intraday_bars(
-            tickers=intraday_tickers,
-            interval=exp_cfg.data.intraday_interval,
+    if not intraday_bars or force_refresh:
+        fetched_intra = _provider().fetch_intraday_bars(
+            tickers=[t for t in tickers if not t.startswith("^")],
+            interval=interval,
             period=exp_cfg.data.intraday_period,
         )
         if fetched_intra:
-            store.save_intraday(fetched_intra, interval=exp_cfg.data.intraday_interval)
+            store.save_intraday(fetched_intra, interval=interval)
             intraday_bars.update(fetched_intra)
 
     if not earnings or force_refresh:
-        provider = build_provider(exp_cfg.data.provider)
-        fetched_earn = provider.fetch_earnings_dates(tickers=tickers, limit=40)
+        fetched_earn = _provider().fetch_earnings_dates(tickers=tickers, limit=40)
         if any(fetched_earn.values()):
             store.save_earnings(fetched_earn)
             earnings.update(fetched_earn)
@@ -248,5 +204,5 @@ def fetch_or_load_dataset(
         daily_bars=daily_bars,
         intraday_bars=intraday_bars,
         earnings_dates=earnings,
-        intraday_interval=exp_cfg.data.intraday_interval,
+        intraday_interval=interval,
     )

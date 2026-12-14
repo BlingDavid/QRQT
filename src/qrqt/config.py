@@ -17,13 +17,7 @@ class AssetSpec(BaseModel):
     ticker: str
     name: str
     tier: str
-    role: Literal[
-        "tradable_optics",
-        "anchor",
-        "benchmark_hedge",
-        "regime_indicator",
-        "catalyst_only",
-    ]
+    role: Literal["tradable_optics", "anchor", "benchmark_hedge", "regime_indicator", "catalyst_only"]
     is_tradable: bool = False
     is_anchor: bool = False
     is_catalyst: bool = False
@@ -172,17 +166,16 @@ class ExperimentConfig(BaseModel):
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
 
 
+def _load_yaml[T: BaseModel](path: str | Path, model_cls: type[T]) -> T:
+    with Path(path).open("r", encoding="utf-8") as fh:
+        return model_cls.model_validate(yaml.safe_load(fh))
+
+
 def load_universe_config(path: str | Path = "configs/universe.yaml") -> UniverseConfig:
     """Load and validate universe YAML configuration."""
-    with Path(path).open("r", encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh)
-    return UniverseConfig.model_validate(raw)
+    return _load_yaml(path, UniverseConfig)
 
 
-def load_experiment_config(
-    path: str | Path = "configs/experiment_default.yaml",
-) -> ExperimentConfig:
+def load_experiment_config(path: str | Path = "configs/experiment_default.yaml") -> ExperimentConfig:
     """Load and validate experiment YAML configuration."""
-    with Path(path).open("r", encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh)
-    return ExperimentConfig.model_validate(raw)
+    return _load_yaml(path, ExperimentConfig)
