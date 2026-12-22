@@ -48,5 +48,5 @@ def build_causal_cost_inputs(
 
     daily_vol = dataset.returns[assets].rolling(21, min_periods=10).std().clip(0.005, 0.15).fillna(0.025)
     trailing_adv = dataset.dollar_volume[assets].rolling(20, min_periods=10).median().clip(lower=1e6).fillna(25e6)
-    borrow_daily = pd.Series({a: dataset.universe.borrow_rate_annual(a) / 252.0 for a in assets}, dtype=float)
+    borrow_daily = pd.Series({a: dataset.universe.borrow_rate_annual(a) / 360.0 for a in assets}, dtype=float)
     return half_spread, daily_vol, trailing_adv, borrow_daily

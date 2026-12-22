@@ -265,9 +265,10 @@ def plot_pnl_attribution_and_regimes(
         ("Resid.\nAlpha", "residual_alpha_ann_pct"), ("SMH\nBeta", "smh_beta_ann_pct"),
         ("QQQ\nBeta", "qqq_beta_ann_pct"), ("Spread", "spread_cost_ann_pct"),
         ("Market\nImpact", "impact_cost_ann_pct"), ("Comm.", "commission_ann_pct"),
-        ("Borrow", "borrow_cost_ann_pct"), ("Net\nReturn", "net_ann_pct"),
+        ("Borrow", "borrow_cost_ann_pct"), ("Fin.", "financing_cost_ann_pct"),
+        ("Net\nReturn", "net_ann_pct"),
     ]
-    labels, values = [k for k, _ in wf_items], [wf[v] for _, v in wf_items]
+    labels, values = [k for k, _ in wf_items], [wf.get(v, 0.0) for _, v in wf_items]
     colors = [PALETTE["emerald"] if v >= 0 else PALETTE["crimson"] for v in values[:-1]] + [PALETTE["navy"]]
     bars = ax.bar(labels, values, color=colors, alpha=0.88, width=0.62)
     ax.axhline(0.0, color="#444444", linewidth=0.9)

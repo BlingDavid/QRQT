@@ -85,7 +85,6 @@ class LeadLagConfig(BaseModel):
     anchors: list[str] = Field(default_factory=lambda: ["NVDA", "AVGO", "SMH"])
     shock_window: int = 21
     shock_z_threshold: float = 1.0
-    holding_horizon_days: int = 3
     signal_decay_halflife: float = 2.0
     sign_mode: Literal["empirical_wf", "continuation", "reversion"] = "empirical_wf"
 
@@ -95,11 +94,10 @@ class RelativeValueConfig(BaseModel):
     zscore_window: int = 63
     entry_z: float = 0.75
     max_z: float = 3.0
-    ou_window: int = 63
+    ou_window: int = 126
     max_ou_halflife: float = 35.0
     signal_ema_halflife: float = 5.0
     tier_neutral: bool = True
-    kalman_hedge: bool = True
 
 
 class PCABenchmarkConfig(BaseModel):
@@ -140,8 +138,9 @@ class PortfolioConfig(BaseModel):
     max_tier_net_weight: float = 0.25
     neutralize_factors: list[str] = Field(default_factory=lambda: ["SMH", "QQQ"])
     use_etf_hedge_leg: bool = True
-    rebalance_deadband: float = 0.030
-    rebalance_every_n_days: int = 5
+    tc_aversion: float = 1.5
+    rebalance_deadband: float = 0.0
+    rebalance_every_n_days: int = 1
     drawdown_throttle_start: float = 0.12
     drawdown_throttle_max: float = 0.25
 
@@ -152,9 +151,9 @@ class ExecutionConfig(BaseModel):
     use_corwin_schultz_spread: bool = True
     corwin_schultz_window: int = 21
     impact_coeff: float = 0.15
-    passive_spread_capture: float = 0.50
     passive_adverse_selection_bps: float = 3.0
     commission_bps: float = 0.5
+    financing_spread_bps: float = 50.0
 
 
 class ExperimentConfig(BaseModel):

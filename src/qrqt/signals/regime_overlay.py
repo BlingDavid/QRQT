@@ -38,7 +38,7 @@ def apply_regime_and_event_overlay(
             combined_scale=pd.DataFrame(1.0, index=dates, columns=tickers),
         )
 
-    # 1. Smooth causal VIX stress throttle
+    # 1. Smooth causal VIX stress throttle (applied at portfolio vol-target level so it isn't normalized away)
     vix = dataset.vix.reindex(dates).ffill().fillna(18.0)
     ramp_lo = max(cfg.vix_high_threshold - 6.0, 12.0)
     ramp = np.clip((vix - ramp_lo) / max(cfg.vix_high_threshold - ramp_lo, 1.0), 0.0, 1.0)
@@ -54,18 +54,18 @@ def apply_regime_and_event_overlay(
         .reindex(index=dates, columns=tickers)
         .fillna(False)
     )
-    earn_scale = pd.DataFrame(np.where(earn_mask, cfg.earnings_scale, 1.0), index=dates, columns=tickers)
-    combined = earn_scale.mul(vix_scale, axis=0)
+    asset_scale = pd.DataFrame(np.where(earn_mask, cfg.earnings_scale, 1.0), index=dates, columns=tickers)
 
-    # 3. Optional options implied-move overlay hook
+    # 3. Optional options implied-move overlay hook (per-asset scaling)
     if implied_move is not None:
         im = implied_move.reindex(index=dates, columns=tickers)
         rv_21 = dataset.returns.reindex(index=dates, columns=tickers).rolling(21).std()
         iv_rv = (im / rv_21.replace(0.0, np.nan)).clip(0.5, 3.0).fillna(1.0)
-        combined = combined * (1.0 / np.maximum(iv_rv, 1.0)).clip(0.35, 1.0)
+        asset_scale = asset_scale * (1.0 / np.maximum(iv_rv, 1.0)).clip(0.35, 1.0)
 
+    combined = asset_scale.mul(vix_scale, axis=0)
     pit = dataset.pit_mask.reindex(index=dates, columns=tickers).fillna(False)
-    filtered = cs_demean(raw_signal * combined, pit & (combined > 0.0))
+    filtered = cs_demean(raw_signal * asset_scale, pit & (asset_scale > 0.0))
 
     return OverlayResult(
         filtered_signal=filtered, vix_scale=vix_scale, earnings_mask=earn_mask, combined_scale=combined

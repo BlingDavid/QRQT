@@ -20,7 +20,7 @@ from qrqt.analytics import (
     plot_pnl_attribution_and_regimes,
     plot_universe_timeline_and_adv,
 )
-from qrqt.backtest import BacktestResult, run_backtest
+from qrqt.backtest import BacktestResult, run_backtest, run_closed_loop_backtest
 from qrqt.config import (
     ExperimentConfig,
     UniverseConfig,
@@ -59,9 +59,16 @@ def _run_variant(
     dataset: MarketDataset,
     factor_betas: dict[str, pd.DataFrame],
     cfg: ExperimentConfig,
+    risk_scale: pd.Series | None = None,
 ) -> BacktestResult:
-    port = construct_portfolio_weights(signal, dataset, factor_betas, cfg.portfolio)
-    return run_backtest(port.target_weights, dataset, cfg.portfolio, cfg.execution)
+    return run_closed_loop_backtest(
+        signals=signal,
+        dataset=dataset,
+        factor_betas=factor_betas,
+        port_cfg=cfg.portfolio,
+        exec_cfg=cfg.execution,
+        risk_scale=risk_scale,
+    )
 
 
 def run_capacity_sweep(
@@ -144,8 +151,8 @@ def run_parameter_sensitivity(
             c.signals.relative_value.zscore_window = zw
             rv_out = compute_economic_rv_signal(dataset, fm.residuals, c.signals.relative_value)
             blended = bw.relative_value * l1_normalize(rv_out.signal) + bw.lead_lag * ll_norm
-            final_sig = apply_regime_and_event_overlay(blended, dataset, c.signals.regime_overlay).filtered_signal
-            bt = _run_variant(final_sig, dataset, fm.betas, c)
+            ov = apply_regime_and_event_overlay(blended, dataset, c.signals.regime_overlay)
+            bt = _run_variant(ov.filtered_signal, dataset, fm.betas, c, risk_scale=ov.vix_scale)
             m_full, m_oos = compute_performance_metrics(bt), compute_performance_metrics(bt, start_date=oos_start)
             rows.append(
                 {
@@ -188,29 +195,34 @@ def run_full_research_pipeline(
     pairs_df = analyze_supply_chain_pairs(ds, ECONOMIC_PAIRS)
     horizon_ic_df = compute_horizon_ic_table(ds, suite.factor_model.residuals, e_cfg.data.in_sample_end)
 
-    # Core strategy & ablation backtests
-    logger.info("Running strategy variants and execution ablations...")
-    port_primary = construct_portfolio_weights(suite.final_signal, ds, suite.factor_model.betas, e_cfg.portfolio)
-    bt_primary_aggr = run_backtest(port_primary.target_weights, ds, e_cfg.portfolio, e_cfg.execution)
+    # Core strategy & ablation backtests (closed-loop QP on live drifted holdings + VIX risk scale)
+    logger.info("Running closed-loop strategy variants and execution ablations...")
+    vix_scale = suite.overlay.vix_scale
+    bt_primary_aggr = _run_variant(suite.final_signal, ds, suite.factor_model.betas, e_cfg, risk_scale=vix_scale)
 
-    exec_pass = e_cfg.execution.model_copy(deep=True, update={"execution_mode": "passive"})
-    exec_vwap = e_cfg.execution.model_copy(deep=True, update={"fill_price_mode": "next_vwap"})
-    bt_primary_pass = run_backtest(port_primary.target_weights, ds, e_cfg.portfolio, exec_pass)
-    bt_primary_vwap = run_backtest(port_primary.target_weights, ds, e_cfg.portfolio, exec_vwap)
+    cfg_pass = e_cfg.model_copy(deep=True)
+    cfg_pass.execution.execution_mode = "passive"
+    bt_primary_pass = _run_variant(suite.final_signal, ds, suite.factor_model.betas, cfg_pass, risk_scale=vix_scale)
+
+    cfg_vwap = e_cfg.model_copy(deep=True)
+    cfg_vwap.execution.fill_price_mode = "next_vwap"
+    bt_primary_vwap = _run_variant(suite.final_signal, ds, suite.factor_model.betas, cfg_vwap, risk_scale=vix_scale)
 
     def _with_overlay(sig: pd.DataFrame) -> BacktestResult:
-        filt = apply_regime_and_event_overlay(sig, ds, e_cfg.signals.regime_overlay).filtered_signal
-        return _run_variant(filt, ds, suite.factor_model.betas, e_cfg)
+        ov = apply_regime_and_event_overlay(sig, ds, e_cfg.signals.regime_overlay)
+        return _run_variant(ov.filtered_signal, ds, suite.factor_model.betas, e_cfg, risk_scale=ov.vix_scale)
 
     bt_econ_rv = _with_overlay(suite.rv_output.signal)
     bt_lead_lag = _with_overlay(suite.lead_lag_signal)
     bt_pca = _with_overlay(suite.pca_signal)
-    bt_no_overlay = _run_variant(suite.blended_raw_signal, ds, suite.factor_model.betas, e_cfg)
+    bt_no_overlay = _run_variant(suite.blended_raw_signal, ds, suite.factor_model.betas, e_cfg, risk_scale=None)
 
     cfg_ols = e_cfg.model_copy(deep=True)
     cfg_ols.signals.factor_model.method = "ols"
     suite_ols = generate_signal_suite(ds, cfg_ols)
-    bt_ols = _run_variant(suite_ols.final_signal, ds, suite_ols.factor_model.betas, cfg_ols)
+    bt_ols = _run_variant(
+        suite_ols.final_signal, ds, suite_ols.factor_model.betas, cfg_ols, risk_scale=suite_ols.overlay.vix_scale
+    )
 
     is_end = e_cfg.data.in_sample_end
     oos_start = (pd.Timestamp(is_end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
@@ -254,6 +266,9 @@ def run_full_research_pipeline(
     regime_df = compute_regime_and_catalyst_splits(bt_primary_aggr, ds, in_sample_end=is_end)
 
     logger.info("Running capacity sweep and parameter sensitivity grid...")
+    port_primary = construct_portfolio_weights(
+        suite.final_signal, ds, suite.factor_model.betas, e_cfg.portfolio, risk_scale=vix_scale
+    )
     capacity_df = run_capacity_sweep(port_primary.target_weights, ds, e_cfg)
     sensitivity_df = run_parameter_sensitivity(ds, e_cfg, suite.factor_model, suite.lead_lag_signal)
 

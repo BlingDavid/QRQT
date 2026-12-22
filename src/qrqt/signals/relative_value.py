@@ -124,8 +124,7 @@ def compute_economic_rv_signal(
     zscore = ((spread - roll.mean()) / roll.std().replace(0.0, np.nan)).clip(-cfg.max_z, cfg.max_z)
 
     # Causal OU half-life gate (full weight <= 12d, linear fade to 0.25 at max_ou_halflife, 0.10 if trending)
-    ou_win = max(cfg.ou_window, 126)
-    ou_hl = rolling_ou_halflife(cum_undamped, window=ou_win, min_obs=max(42, ou_win // 3))
+    ou_hl = rolling_ou_halflife(cum_undamped, window=cfg.ou_window, min_obs=max(30, cfg.ou_window // 3))
     hl_vals = ou_hl.to_numpy(dtype=float)
     gate_vals = np.where(
         np.isfinite(hl_vals) & (hl_vals > 0.0) & (hl_vals <= cfg.max_ou_halflife),

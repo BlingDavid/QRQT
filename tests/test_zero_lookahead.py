@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from qrqt.backtest import build_causal_cost_inputs, run_backtest
+from qrqt.backtest import build_causal_cost_inputs, run_closed_loop_backtest
 from qrqt.config import (
     AssetSpec,
     ExperimentConfig,
@@ -219,12 +219,12 @@ def test_full_pipeline_zero_lookahead(
         err_msg="Lookahead detected in pairwise Kalman spread!",
     )
 
-    # 4. Portfolio construction weights
+    # 4. Portfolio construction weights (with VIX risk scale)
     port_b = construct_portfolio_weights(
-        sig_base.final_signal, ds_base, sig_base.factor_model.betas, cfg.portfolio
+        sig_base.final_signal, ds_base, sig_base.factor_model.betas, cfg.portfolio, risk_scale=sig_base.overlay.vix_scale
     )
     port_m = construct_portfolio_weights(
-        sig_mut.final_signal, ds_mut, sig_mut.factor_model.betas, cfg.portfolio
+        sig_mut.final_signal, ds_mut, sig_mut.factor_model.betas, cfg.portfolio, risk_scale=sig_mut.overlay.vix_scale
     )
     np.testing.assert_allclose(
         port_b.target_weights.loc[:cutoff_dt].to_numpy(),
@@ -249,9 +249,13 @@ def test_full_pipeline_zero_lookahead(
             err_msg=f"Lookahead detected in cost input {name}!",
         )
 
-    # 6. Full backtest executed ledger (weights, gross & net returns, costs)
-    bt_b = run_backtest(port_b.target_weights, ds_base, cfg.portfolio, cfg.execution)
-    bt_m = run_backtest(port_m.target_weights, ds_mut, cfg.portfolio, cfg.execution)
+    # 6. Full closed-loop backtest ledger (live QP + drifted weights, gross/net returns, costs)
+    bt_b = run_closed_loop_backtest(
+        sig_base.final_signal, ds_base, sig_base.factor_model.betas, cfg.portfolio, cfg.execution, risk_scale=sig_base.overlay.vix_scale
+    )
+    bt_m = run_closed_loop_backtest(
+        sig_mut.final_signal, ds_mut, sig_mut.factor_model.betas, cfg.portfolio, cfg.execution, risk_scale=sig_mut.overlay.vix_scale
+    )
     for field_name in ("executed_weights", "gross_returns", "net_returns", "total_cost"):
         val_b = getattr(bt_b, field_name).loc[:cutoff_dt].to_numpy()
         val_m = getattr(bt_m, field_name).loc[:cutoff_dt].to_numpy()
@@ -261,7 +265,7 @@ def test_full_pipeline_zero_lookahead(
             rtol=0.0,
             atol=0.0,
             equal_nan=True,
-            err_msg=f"Lookahead detected in BacktestResult.{field_name}!",
+            err_msg=f"Lookahead detected in closed-loop BacktestResult.{field_name}!",
         )
 
 

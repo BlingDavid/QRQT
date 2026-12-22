@@ -104,6 +104,7 @@ def compute_performance_metrics(
         "ann_impact_cost_bps": ann_bps(bt.impact_cost),
         "ann_commission_bps": ann_bps(bt.commission_cost),
         "ann_borrow_cost_bps": ann_bps(bt.borrow_cost),
+        "ann_financing_cost_bps": ann_bps(bt.financing_cost),
         "breakeven_extra_cost_bps": float(n.sum() / tot_traded * 10_000.0) if tot_traded > 1e-6 else 0.0,
         "avg_fill_rate": float(bt.fill_rate.loc[mask].mean()),
     }
@@ -166,6 +167,7 @@ def compute_pnl_attribution(
         "impact_cost_ann_pct": -ann_pct(bt.impact_cost),
         "commission_ann_pct": -ann_pct(bt.commission_cost),
         "borrow_cost_ann_pct": -ann_pct(bt.borrow_cost),
+        "financing_cost_ann_pct": -ann_pct(bt.financing_cost),
         "net_ann_pct": ann_pct(bt.net_returns),
     }
     return {
