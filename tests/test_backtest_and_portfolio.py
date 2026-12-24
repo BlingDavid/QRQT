@@ -201,17 +201,21 @@ def test_exact_compounded_mtm_weight_drift_and_weekend_borrow() -> None:
 
 
 def test_closed_loop_qp_turnover_penalty_reduces_churn() -> None:
-    """Higher convex QP L1 transaction-cost aversion must strictly reduce realized turnover."""
+    """Higher convex QP L1 transaction-cost aversion must reduce turnover without freezing default vol."""
     ds, cfg = make_synthetic_dataset(n_days=240, seed=31)
     sig = generate_signal_suite(ds, cfg)
     c_lo = cfg.portfolio.model_copy(deep=True, update={"tc_aversion": 0.0})
     c_hi = cfg.portfolio.model_copy(deep=True, update={"tc_aversion": 4.0})
+    bt_def = run_closed_loop_backtest(
+        sig.final_signal, ds, sig.factor_model.betas, cfg.portfolio, cfg.execution, risk_scale=sig.overlay.vix_scale
+    )
     bt_lo = run_closed_loop_backtest(
         sig.final_signal, ds, sig.factor_model.betas, c_lo, cfg.execution, risk_scale=sig.overlay.vix_scale
     )
     bt_hi = run_closed_loop_backtest(
         sig.final_signal, ds, sig.factor_model.betas, c_hi, cfg.execution, risk_scale=sig.overlay.vix_scale
     )
+    assert float(bt_def.gross_returns.std() * np.sqrt(252.0)) > 0.035
     assert bt_hi.turnover.sum() < bt_lo.turnover.sum() * 0.85
 
 
