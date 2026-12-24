@@ -41,22 +41,19 @@ class SupplyChainUniverse:
     def tickers_by_tier(self, tradable_only: bool = True) -> dict[str, list[str]]:
         grouped: dict[str, list[str]] = {}
         for asset in self.config.assets:
-            if tradable_only and not asset.is_tradable:
-                continue
-            grouped.setdefault(asset.tier, []).append(asset.ticker)
+            if not tradable_only or asset.is_tradable:
+                grouped.setdefault(asset.tier, []).append(asset.ticker)
         return grouped
 
     def borrow_rate_annual(self, ticker: str) -> float:
         spec = self._assets.get(ticker)
-        if spec is None:
-            return self.config.borrow_rates_annual.get("gc", 0.0035)
-        return self.config.borrow_rates_annual.get(spec.borrow_tier, 0.0050)
+        tier = spec.borrow_tier if spec else "gc"
+        return self.config.borrow_rates_annual.get(tier, 0.0050 if spec else 0.0035)
 
     def spread_floor_bps(self, ticker: str) -> float:
         spec = self._assets.get(ticker)
-        if spec is None:
-            return self.config.spread_floor_bps.get("large_cap", 5.0)
-        return self.config.spread_floor_bps.get(spec.liquidity_tier, 8.0)
+        tier = spec.liquidity_tier if spec else "large_cap"
+        return self.config.spread_floor_bps.get(tier, 8.0 if spec else 5.0)
 
     def build_pit_eligibility_mask(
         self,
@@ -65,82 +62,45 @@ class SupplyChainUniverse:
         dollar_volume: pd.DataFrame,
         adv_window: int = 20,
     ) -> pd.DataFrame:
-        """Build a strictly causal boolean eligibility matrix for tradable tickers.
-
-        An asset i is eligible at close of date t iff:
-          1. t >= pit_start_date(i)
-          2. Asset has at least `min_warmup_trading_days` non-null adjusted closes up to t
-          3. Trailing `adv_window`-day median dollar volume through t >= min_trailing_adv_usd
-          4. Unadjusted close price at t >= min_nominal_price_usd
-          5. Adjusted close at t is finite and positive
-
-        Every criterion depends strictly on data at timestamps <= t (zero lookahead).
-        """
+        """Build strictly causal boolean eligibility matrix (IPO + warmup + ADV + nominal price)."""
         tradable = [t for t in self.tradable_tickers if t in adj_close.columns]
         index = adj_close.index
         mask = pd.DataFrame(False, index=index, columns=tradable, dtype=bool)
-
-        warmup = self.config.min_warmup_trading_days
-        min_adv = self.config.min_trailing_adv_usd
-        min_px = self.config.min_nominal_price_usd
+        cfg = self.config
 
         for ticker in tradable:
-            spec = self._assets[ticker]
-            pit_start = pd.Timestamp(spec.pit_start_date)
+            pit_start = pd.Timestamp(self._assets[ticker].pit_start_date)
             if index.tz is not None and pit_start.tz is None:
                 pit_start = pit_start.tz_localize(index.tz)
 
             px_adj = adj_close[ticker]
             px_raw = raw_close[ticker] if ticker in raw_close.columns else px_adj
-            dv = dollar_volume[ticker] if ticker in dollar_volume.columns else pd.Series(
-                np.nan, index=index
-            )
+            dv = dollar_volume[ticker] if ticker in dollar_volume.columns else pd.Series(np.nan, index=index)
 
             valid_px = px_adj.notna() & np.isfinite(px_adj) & (px_adj > 0.0)
             after_ipo = pd.Series(index >= pit_start, index=index)
-            obs_count = (valid_px & after_ipo).cumsum()
-            warmed_up = obs_count >= warmup
-
-            trailing_adv = dv.rolling(window=adv_window, min_periods=adv_window).median()
-            liquid = trailing_adv >= min_adv
-            price_ok = px_raw >= min_px
-
-            mask[ticker] = (valid_px & after_ipo & warmed_up & liquid & price_ok).fillna(False)
+            warmed_up = (valid_px & after_ipo).cumsum() >= cfg.min_warmup_trading_days
+            liquid = dv.rolling(window=adv_window, min_periods=adv_window).median() >= cfg.min_trailing_adv_usd
+            mask[ticker] = (valid_px & after_ipo & warmed_up & liquid & (px_raw >= cfg.min_nominal_price_usd)).fillna(False)
 
         return mask
 
     def summary_table(
-        self,
-        adj_close: pd.DataFrame,
-        dollar_volume: pd.DataFrame,
-        pit_mask: pd.DataFrame,
+        self, adj_close: pd.DataFrame, dollar_volume: pd.DataFrame, pit_mask: pd.DataFrame
     ) -> pd.DataFrame:
         """Create a diagnostic summary table of PIT entry dates and liquidity."""
+        fmt_dt = lambda d: d.strftime("%Y-%m-%d") if pd.notna(d) else "N/A"  # noqa: E731
         rows = []
         for asset in self.config.assets:
             t = asset.ticker
             if t not in adj_close.columns:
                 continue
             valid = adj_close[t].dropna()
-            first_obs = valid.index.min() if not valid.empty else pd.NaT
-            last_obs = valid.index.max() if not valid.empty else pd.NaT
-            first_eligible = pd.NaT
-            eligible_days = 0
-            if t in pit_mask.columns:
-                elig = pit_mask[t]
-                eligible_days = int(elig.sum())
-                if eligible_days > 0:
-                    first_eligible = elig[elig].index.min()
-            med_adv_m = (
-                float(dollar_volume[t].dropna().median() / 1e6)
-                if t in dollar_volume.columns and not dollar_volume[t].dropna().empty
-                else np.nan
-            )
-            recent_adv_m = (
-                float(dollar_volume[t].dropna().tail(63).median() / 1e6)
-                if t in dollar_volume.columns and not dollar_volume[t].dropna().empty
-                else np.nan
-            )
+            elig = pit_mask[t] if t in pit_mask.columns else pd.Series(False, index=adj_close.index)
+            elig_days = int(elig.sum())
+            dv = dollar_volume[t].dropna() if t in dollar_volume.columns else pd.Series(dtype=float)
+            med_adv = float(dv.median() / 1e6) if not dv.empty else np.nan
+            rec_adv = float(dv.tail(63).median() / 1e6) if not dv.empty else np.nan
             rows.append(
                 {
                     "ticker": t,
@@ -148,16 +108,12 @@ class SupplyChainUniverse:
                     "tier": asset.tier,
                     "role": asset.role,
                     "pit_start_cfg": asset.pit_start_date,
-                    "first_bar": first_obs.strftime("%Y-%m-%d") if pd.notna(first_obs) else "N/A",
-                    "first_eligible": (
-                        first_eligible.strftime("%Y-%m-%d") if pd.notna(first_eligible) else "N/A"
-                    ),
-                    "last_bar": last_obs.strftime("%Y-%m-%d") if pd.notna(last_obs) else "N/A",
-                    "eligible_days": eligible_days,
-                    "median_adv_usd_m": round(med_adv_m, 1) if np.isfinite(med_adv_m) else np.nan,
-                    "recent_63d_adv_usd_m": (
-                        round(recent_adv_m, 1) if np.isfinite(recent_adv_m) else np.nan
-                    ),
+                    "first_bar": fmt_dt(valid.index.min() if not valid.empty else pd.NaT),
+                    "first_eligible": fmt_dt(elig[elig].index.min() if elig_days > 0 else pd.NaT),
+                    "last_bar": fmt_dt(valid.index.max() if not valid.empty else pd.NaT),
+                    "eligible_days": elig_days,
+                    "median_adv_usd_m": round(med_adv, 1) if np.isfinite(med_adv) else np.nan,
+                    "recent_63d_adv_usd_m": round(rec_adv, 1) if np.isfinite(rec_adv) else np.nan,
                     "borrow_bps_yr": round(self.borrow_rate_annual(t) * 10_000, 0),
                     "spread_floor_bps": self.spread_floor_bps(t),
                 }

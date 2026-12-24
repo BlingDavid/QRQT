@@ -23,7 +23,6 @@ signals:
     anchors: ["NVDA", "AVGO", "SMH"]
     shock_window: 21
     shock_z_threshold: 1.0
-    holding_horizon_days: 3
     signal_decay_halflife: 2.0
     sign_mode: "empirical_wf"      # Walk-forward sign estimation or fixed ("continuation" / "reversion")
 
@@ -32,11 +31,10 @@ signals:
     zscore_window: 63              # Rolling z-score standardization window
     entry_z: 0.75                  # Soft entry threshold / deadzone
     max_z: 3.0                     # Signal Winsorization cap
-    ou_window: 63                  # Rolling Ornstein-Uhlenbeck half-life estimation window
+    ou_window: 126                 # Rolling Ornstein-Uhlenbeck half-life estimation window
     max_ou_halflife: 35.0          # Downweight non-mean-reverting spreads (HL > 35d)
     signal_ema_halflife: 5.0       # Causal signal smoothing to match ~10-15d holding period
     tier_neutral: true             # Demean within supply-chain tier when tier size >= 2
-    kalman_hedge: true
 
   pca_benchmark:
     n_components: 2
@@ -45,7 +43,7 @@ signals:
 
   regime_overlay:
     enabled: true
-    vix_high_threshold: 28.0       # Scale down RV exposure in extreme VIX stress
+    vix_high_threshold: 28.0       # Scale down portfolio vol target in extreme VIX stress
     vix_high_scale: 0.50
     earnings_blackout_before: 1    # Trading days before own earnings to flatten
     earnings_blackout_after: 1     # Trading days after own earnings to stay flat
@@ -57,15 +55,16 @@ signals:
 
 portfolio:
   nav_usd: 10000000.0              # $10M base trading book NAV
-  target_annual_vol: 0.10          # 10% annualized portfolio vol target
+  target_annual_vol: 0.10          # 10% annualized portfolio vol target (scaled by VIX/DD throttles)
   vol_lookback: 42                 # Strictly lagged trailing vol lookback
   max_gross_leverage: 2.0          # 200% gross cap (100% long / 100% short)
   max_single_name_weight: 0.15     # 15% max single-stock weight
   max_tier_net_weight: 0.25        # 25% max net exposure per supply-chain tier
   neutralize_factors: ["SMH", "QQQ"]
   use_etf_hedge_leg: true          # Explicitly hedge residual SMH/QQQ beta via liquid ETFs
-  rebalance_deadband: 0.030        # Do not trade if |w_target - w_prev| < 3.0% NAV
-  rebalance_every_n_days: 3        # Twice-weekly rebalance cadence + immediate blackout exits
+  tc_aversion: 1.5                 # L1 transaction-cost penalty in convex QP optimizer
+  rebalance_deadband: 0.0          # L1 QP cost penalty provides native economic no-trade zone
+  rebalance_every_n_days: 1        # Daily closed-loop optimization (no calendar-phase artifact)
   drawdown_throttle_start: 0.15    # Begin scaling risk at -15% trailing DD
   drawdown_throttle_max: 0.30      # Floor scale (0.25x) at -30% trailing DD
 
@@ -75,6 +74,6 @@ execution:
   use_corwin_schultz_spread: true
   corwin_schultz_window: 21
   impact_coeff: 0.15               # Almgren-Chriss Y coefficient in sqrt(Q/ADV) law
-  passive_spread_capture: 0.50     # Passive limit orders save 50% of half-spread when filled
   passive_adverse_selection_bps: 3.0
   commission_bps: 0.5              # 0.5 bps institutional prime/clearing fee
+  financing_spread_bps: 50.0       # ACT/360 prime-brokerage financing spread on net exposure

@@ -1,4 +1,4 @@
-"""Market-neutral, beta-neutral, volatility-targeted portfolio construction."""
+"""Convex cost-aware, beta-neutral, volatility-targeted portfolio construction."""
 
 from __future__ import annotations
 
@@ -24,36 +24,280 @@ class PortfolioConstructionResult:
     net_exposure: pd.Series
 
 
-def _project_dollar_and_beta_neutral(
-    w: np.ndarray,
-    beta_matrix: np.ndarray,
-    active_mask: np.ndarray,
+def _project_box_tier_gross(
+    z: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    tier_groups: list[list[int]],
+    tier_cap: float,
+    max_gross: float,
 ) -> np.ndarray:
-    """Project weight vector onto the nullspace of [1, beta_factors] over active names.
+    """Project weight vector onto box bounds, supply-chain tier net caps, and L1 gross cap."""
+    z = np.clip(z, lb, ub)
+    if tier_groups:
+        for _ in range(3):
+            for grp in tier_groups:
+                net = float(z[grp].sum())
+                if abs(net) > tier_cap:
+                    z[grp] -= (net - np.sign(net) * tier_cap) / len(grp)
+                    z = np.clip(z, lb, ub)
+    gross = float(np.abs(z).sum())
+    if gross > max_gross and gross > 1e-12:
+        z = z * (max_gross / gross)
+    return z
 
-    Solves min ||u - w||_2^2 s.t. A' u = 0 where columns of A are [1, beta_1, ..., beta_k].
+
+def _solve_cost_aware_qp(
+    alpha: np.ndarray,
+    cov: np.ndarray,
+    A: np.ndarray,
+    w_prev: np.ndarray,
+    cost_vec: np.ndarray,
+    lb: np.ndarray,
+    ub: np.ndarray,
+    tier_groups: list[list[int]],
+    tier_cap: float,
+    max_gross: float,
+    max_iters: int = 80,
+) -> np.ndarray:
+    """Solve convex cost-aware QP via ADMM over active variables.
+
+    min_w  0.5 * w' cov w - alpha' w + cost_vec' |w - w_prev|
+    s.t.   A w = 0, lb <= w <= ub, |sum_{i in g} w_i| <= tier_cap, ||w||_1 <= max_gross
     """
-    idx = np.where(active_mask)[0]
-    m = len(idx)
-    if m < 2:
-        return np.zeros_like(w)
+    n, m = len(alpha), A.shape[0]
+    rho = max(float(np.mean(np.diag(cov))) * 2.0, 0.25)
 
-    w_act = w[idx].copy()
-    # Build constraint matrix A (m x c)
-    cols = [np.ones(m, dtype=float)]
-    if beta_matrix.size > 0 and m >= beta_matrix.shape[1] + 2:
-        for f in range(beta_matrix.shape[1]):
-            b = beta_matrix[idx, f]
-            if np.all(np.isfinite(b)) and np.std(b) > 1e-4:
-                cols.append(b)
-    A = np.column_stack(cols)
-    # Regularized normal equations for numerical stability
-    ata = A.T @ A + 1e-6 * np.eye(A.shape[1])
-    proj = w_act - A @ np.linalg.solve(ata, A.T @ w_act)
+    kkt = np.zeros((n + m, n + m), dtype=float)
+    kkt[:n, :n] = cov + rho * np.eye(n)
+    kkt[:n, n:] = A.T
+    kkt[n:, :n] = A
+    kkt[n:, n:] = -1e-9 * np.eye(m)
+    kkt_inv = np.linalg.inv(kkt)
 
-    out = np.zeros_like(w)
-    out[idx] = proj
-    return out
+    w = np.clip(w_prev.copy(), lb, ub)
+    z = w.copy()
+    u = np.zeros(n, dtype=float)
+    rhs = np.zeros(n + m, dtype=float)
+    thresh = cost_vec / rho
+
+    for _ in range(max_iters):
+        rhs[:n] = alpha + rho * (z - u)
+        w = (kkt_inv @ rhs)[:n]
+        d = (w + u) - w_prev
+        z_prox = w_prev + np.sign(d) * np.maximum(np.abs(d) - thresh, 0.0)
+        z_new = _project_box_tier_gross(z_prox, lb, ub, tier_groups, tier_cap, max_gross)
+        r_primal = float(np.linalg.norm(w - z_new))
+        r_dual = rho * float(np.linalg.norm(z_new - z))
+        z = z_new
+        u += w - z
+        if r_primal < 1e-6 and r_dual < 1e-6:
+            break
+
+    return z
+
+
+class DailyPortfolioOptimizer:
+    """Strictly causal single-step convex QP optimizer for open- or closed-loop execution."""
+
+    def __init__(
+        self,
+        signals: pd.DataFrame,
+        dataset: MarketDataset,
+        factor_betas: dict[str, pd.DataFrame],
+        cfg: PortfolioConfig,
+        risk_scale: pd.Series | None = None,
+        half_spread_bps: pd.DataFrame | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.dates = signals.index
+        self.tradable = [t for t in signals.columns if t in dataset.returns.columns]
+        self.hedge_factors = [
+            f for f in cfg.neutralize_factors if f in factor_betas and f in dataset.returns.columns
+        ]
+        self.hedge_cols = [f for f in self.hedge_factors if f not in self.tradable]
+        self.all_assets = self.tradable + (self.hedge_cols if cfg.use_etf_hedge_leg else [])
+        self.n_trad = len(self.tradable)
+        self.n_all = len(self.all_assets)
+        self.n_f = len(self.hedge_factors)
+        self.hedge_pos = {
+            f: self.all_assets.index(f) for f in self.hedge_factors if f in self.all_assets[self.n_trad :]
+        }
+
+        self.sig_np = signals[self.tradable].fillna(0.0).to_numpy(dtype=float)
+        self.pit_np = (
+            dataset.pit_mask.reindex(index=self.dates, columns=self.tradable).fillna(False).to_numpy(dtype=bool)
+        )
+        self.ret_all = dataset.returns.reindex(index=self.dates, columns=self.all_assets).to_numpy(dtype=float)
+        self.risk_scale_np = (
+            risk_scale.reindex(self.dates).ffill().fillna(1.0).clip(0.0, 1.0).to_numpy(dtype=float)
+            if risk_scale is not None
+            else np.ones(len(self.dates), dtype=float)
+        )
+
+        # Strictly causal per-asset transaction cost input (decimal half-spread) for QP L1 penalty
+        if half_spread_bps is not None:
+            hs_arr = half_spread_bps.reindex(index=self.dates, columns=self.all_assets).ffill().fillna(5.0).to_numpy(dtype=float)
+        else:
+            floors = np.array([dataset.universe.spread_floor_bps(a) for a in self.all_assets], dtype=float)
+            hs_arr = np.tile(floors, (len(self.dates), 1))
+        self.cost_dec = hs_arr / 10_000.0
+
+        self.beta_tensor = np.zeros((len(self.dates), self.n_trad, self.n_f), dtype=float)
+        for fi, fname in enumerate(self.hedge_factors):
+            self.beta_tensor[:, :, fi] = (
+                factor_betas[fname].reindex(index=self.dates, columns=self.tradable).fillna(0.0).clip(-3.0, 3.0)
+            )
+
+        self.tier_groups: dict[str, list[int]] = {}
+        for j, tkr in enumerate(self.tradable):
+            self.tier_groups.setdefault(dataset.universe.tier_of(tkr), []).append(j)
+
+    def ex_ante_factor_betas(self, t: int, w_row: np.ndarray) -> np.ndarray:
+        """Compute residual ex-ante factor betas of weight vector `w_row` at date index `t`."""
+        betas = np.zeros(self.n_f, dtype=float)
+        for fi, fname in enumerate(self.hedge_factors):
+            betas[fi] = float(w_row[: self.n_trad] @ self.beta_tensor[t, :, fi]) + (
+                w_row[self.hedge_pos[fname]] if fname in self.hedge_pos else 0.0
+            )
+        return betas
+
+    def step(
+        self,
+        t: int,
+        w_prev: np.ndarray,
+        extra_risk_scale: float = 1.0,
+    ) -> tuple[np.ndarray, float, np.ndarray]:
+        """Compute strictly causal optimal target weights at date index `t` given live `w_prev`."""
+        cfg = self.cfg
+        active_opt = self.pit_np[t] & (np.abs(self.sig_np[t]) > 1e-10)
+        eff_scale = float(np.clip(self.risk_scale_np[t] * extra_risk_scale, 0.0, 1.0))
+
+        if int(active_opt.sum()) < 2 or eff_scale <= 1e-6:
+            z = np.zeros(self.n_all, dtype=float)
+            return z, 0.0, np.zeros(self.n_f, dtype=float)
+
+        # Optional multi-day cadence (still forces immediate rebalance on PIT/blackout exits)
+        forced_exit = bool(np.any((np.abs(w_prev[: self.n_trad]) > 1e-10) & (~active_opt)))
+        if (
+            cfg.rebalance_every_n_days > 1
+            and (t % cfg.rebalance_every_n_days != 0)
+            and (np.abs(w_prev).sum() >= 1e-10)
+            and not forced_exit
+        ):
+            return w_prev.copy(), np.nan, self.ex_ante_factor_betas(t, w_prev)
+
+        # Active variable subset: active tradable optics + ETF hedge legs (inactive optics fixed to exact 0.0)
+        act_opt_idx = np.where(active_opt)[0]
+        hedge_idx = np.arange(self.n_trad, self.n_all)
+        act_all = np.concatenate([act_opt_idx, hedge_idx])
+        m_opt, n_act = len(act_opt_idx), len(act_all)
+
+        # 1. Strictly causal 20%-shrunk annualized covariance matrix over active subset
+        win_ret = self.ret_all[max(0, t - cfg.vol_lookback + 1) : t + 1, :]
+        if win_ret.shape[0] >= 15:
+            sub_r = np.nan_to_num(win_ret[:, act_all], nan=0.0)
+            cov_d = np.cov(sub_r, rowvar=False, ddof=1)
+            cov_d = np.array([[float(cov_d)]]) if cov_d.ndim == 0 else cov_d
+            cov_ann = (0.80 * cov_d + 0.20 * np.diag(np.diag(cov_d))) * 252.0
+            # Floor diagonal variance at (12% ann vol)^2 for numerical conditioning
+            diag_floor = np.maximum(np.diag(cov_ann), 0.12**2)
+            np.fill_diagonal(cov_ann, diag_floor)
+        else:
+            cov_ann = np.eye(n_act, dtype=float) * (0.35**2)
+
+        # 2. Exact linear neutrality constraint matrix A w = 0:
+        #    Row 0: optics dollar neutrality; Rows 1..k: SMH/QQQ factor beta neutrality
+        rows: list[np.ndarray] = []
+        dollar_row = np.zeros(n_act, dtype=float)
+        dollar_row[:m_opt] = 1.0
+        rows.append(dollar_row)
+
+        for fi, fname in enumerate(self.hedge_factors):
+            brow = np.zeros(n_act, dtype=float)
+            b_opt = self.beta_tensor[t, act_opt_idx, fi]
+            has_etf = fname in self.hedge_pos
+            if has_etf or (m_opt >= self.n_f + 2 and np.std(b_opt) > 1e-4):
+                brow[:m_opt] = b_opt
+                if has_etf:
+                    brow[m_opt + (self.hedge_pos[fname] - self.n_trad)] = 1.0
+                rows.append(brow)
+        A = np.vstack(rows)
+
+        # 3. Calibrate annualized alpha scale so unconstrained beta-neutral MV portfolio hits eff_target_vol
+        eff_target_vol = cfg.target_annual_vol * eff_scale
+        eff_max_gross = cfg.max_gross_leverage * eff_scale
+        eff_max_name = cfg.max_single_name_weight * eff_scale
+        eff_max_tier = cfg.max_tier_net_weight * eff_scale
+
+        alpha_raw = np.zeros(n_act, dtype=float)
+        alpha_raw[:m_opt] = self.sig_np[t, act_opt_idx]
+
+        # Single KKT solve for unconstrained zero-cost direction w0 = argmin_{Aw=0} 0.5 w'cov w - alpha_raw' w
+        m_c = A.shape[0]
+        kkt0 = np.zeros((n_act + m_c, n_act + m_c), dtype=float)
+        kkt0[:n_act, :n_act] = cov_ann + 1e-6 * np.eye(n_act)
+        kkt0[:n_act, n_act:] = A.T
+        kkt0[n_act:, :n_act] = A
+        kkt0[n_act:, n_act:] = -1e-9 * np.eye(m_c)
+        rhs0 = np.zeros(n_act + m_c, dtype=float)
+        rhs0[:n_act] = alpha_raw
+        w0 = np.linalg.solve(kkt0, rhs0)[:n_act]
+        vol0 = float(np.sqrt(max(float(w0 @ cov_ann @ w0), 1e-12)))
+        if vol0 < 1e-8 or float(np.abs(w0[:m_opt]).sum()) < 1e-10:
+            z = np.zeros(self.n_all, dtype=float)
+            return z, 0.0, np.zeros(self.n_f, dtype=float)
+
+        alpha_cal = alpha_raw * (eff_target_vol / max(vol0, 1e-4))
+
+        # 4. Box bounds, local active tier index groups, and L1 transaction-cost vector
+        lb = np.full(n_act, -eff_max_name, dtype=float)
+        ub = np.full(n_act, eff_max_name, dtype=float)
+        if n_act > m_opt:
+            etf_cap = min(0.45 * eff_max_gross, 0.60)
+            lb[m_opt:] = -etf_cap
+            ub[m_opt:] = etf_cap
+
+        opt_to_local = {int(orig): loc for loc, orig in enumerate(act_opt_idx)}
+        local_tiers = [
+            [opt_to_local[i] for i in grp if i in opt_to_local]
+            for grp in self.tier_groups.values()
+        ]
+        local_tiers = [g for g in local_tiers if len(g) > 0]
+
+        # Scale L1 spread cost into annualized objective units (tc_aversion controls turnover discipline)
+        # Note: objective uses annualized variance (252x daily); scale per-trade cost to match expected hold horizon
+        cost_vec = cfg.tc_aversion * self.cost_dec[t, act_all] * (252.0 / 15.0)
+        w_prev_act = w_prev[act_all]
+
+        w_act = _solve_cost_aware_qp(
+            alpha=alpha_cal,
+            cov=cov_ann,
+            A=A,
+            w_prev=w_prev_act,
+            cost_vec=cost_vec,
+            lb=lb,
+            ub=ub,
+            tier_groups=local_tiers,
+            tier_cap=eff_max_tier,
+            max_gross=eff_max_gross,
+        )
+
+        # Optional legacy deadband if user explicitly sets rebalance_deadband > 0
+        w_full = np.zeros(self.n_all, dtype=float)
+        w_full[act_all] = w_act
+        if cfg.rebalance_deadband > 0.0 and t > 0:
+            keep = (np.abs(w_full - w_prev) < cfg.rebalance_deadband) & (np.abs(w_full) >= 1e-10)
+            w_full = np.where(keep, w_prev, w_full)
+            g_fin = float(np.abs(w_full).sum())
+            if g_fin > eff_max_gross > 1e-12:
+                w_full *= eff_max_gross / g_fin
+
+        # Strictly enforce exact 0.0 on inactive / blackout optics
+        w_full[: self.n_trad] = np.where(active_opt, w_full[: self.n_trad], 0.0)
+        w_act_fin = w_full[act_all]
+        ex_vol = float(np.sqrt(max(float(w_act_fin @ cov_ann @ w_act_fin), 0.0)))
+        return w_full, ex_vol, self.ex_ante_factor_betas(t, w_full)
 
 
 def construct_portfolio_weights(
@@ -61,201 +305,37 @@ def construct_portfolio_weights(
     dataset: MarketDataset,
     factor_betas: dict[str, pd.DataFrame],
     cfg: PortfolioConfig,
+    risk_scale: pd.Series | None = None,
+    half_spread_bps: pd.DataFrame | None = None,
 ) -> PortfolioConstructionResult:
-    """Build strictly causal target portfolio weights at each date t.
-
-    Pipeline at close of date t (using strictly data <= t):
-      1. Inverse-volatility risk-parity scaling of raw alpha scores.
-      2. Constrained projection for dollar-neutrality and factor beta-neutrality.
-      3. Iterative single-name cap (`max_single_name_weight`) and supply-chain tier
-         net exposure cap (`max_tier_net_weight`), re-centering to dollar-neutral.
-      4. Optional liquid ETF hedge leg (`SMH`, `QQQ`) to absorb residual factor beta
-         left after single-name capping.
-      5. Causal shrinkage-covariance volatility targeting (`target_annual_vol`) capped
-         by `max_gross_leverage`.
-      6. No-trade rebalance deadband (`rebalance_deadband`) to suppress tiny churn
-         while still forcing immediate exits when an asset's target becomes 0.
-    """
-    dates = signals.index
-    tradable = [t for t in signals.columns if t in dataset.returns.columns]
-    hedge_factors = [
-        f for f in cfg.neutralize_factors if f in factor_betas and f in dataset.returns.columns
-    ]
-    all_assets = tradable + ([f for f in hedge_factors if f not in tradable] if cfg.use_etf_hedge_leg else [])
-    hedge_cols = [f for f in hedge_factors if f not in tradable]
-
-    n_dates = len(dates)
-    n_trad = len(tradable)
-    n_all = len(all_assets)
-
-    sig_np = signals[tradable].fillna(0.0).to_numpy(dtype=float)
-    pit_np = dataset.pit_mask.reindex(index=dates, columns=tradable).fillna(False).to_numpy(dtype=bool)
-    ret_all = dataset.returns.reindex(index=dates, columns=all_assets).to_numpy(dtype=float)
-
-    # Causal rolling asset volatility (trailing vol_lookback)
-    vol_df = (
-        dataset.returns.reindex(index=dates, columns=tradable)
-        .rolling(window=cfg.vol_lookback, min_periods=max(15, cfg.vol_lookback // 2))
-        .std()
-        * np.sqrt(252.0)
+    """Build strictly causal target portfolio weights using the convex cost-aware QP."""
+    opt = DailyPortfolioOptimizer(
+        signals=signals,
+        dataset=dataset,
+        factor_betas=factor_betas,
+        cfg=cfg,
+        risk_scale=risk_scale,
+        half_spread_bps=half_spread_bps,
     )
-    vol_np = vol_df.clip(lower=0.12, upper=2.50).fillna(0.45).to_numpy(dtype=float)
-
-    # Align factor beta arrays (n_dates x n_trad x n_factors)
-    n_f = len(hedge_factors)
-    beta_tensor = np.zeros((n_dates, n_trad, n_f), dtype=float)
-    for fi, fname in enumerate(hedge_factors):
-        b_df = factor_betas[fname].reindex(index=dates, columns=tradable)
-        beta_tensor[:, :, fi] = b_df.fillna(0.0).clip(-3.0, 3.0).to_numpy(dtype=float)
-
-    # Map supply-chain tiers to integer index groups for tier net caps
-    tier_groups: dict[str, list[int]] = {}
-    for j, tkr in enumerate(tradable):
-        tier_groups.setdefault(dataset.universe.tier_of(tkr), []).append(j)
-
-    weights_all = np.zeros((n_dates, n_all), dtype=float)
-    ex_ante_vol = np.full(n_dates, np.nan, dtype=float)
-    ex_ante_betas = np.zeros((n_dates, n_f), dtype=float)
-
-    w_prev = np.zeros(n_all, dtype=float)
-    L = cfg.vol_lookback
+    n_dates = len(opt.dates)
+    weights_all = np.zeros((n_dates, opt.n_all), dtype=float)
+    ex_ante_vol = np.full(n_dates, np.nan)
+    ex_ante_betas = np.zeros((n_dates, opt.n_f), dtype=float)
+    w_prev = np.zeros(opt.n_all, dtype=float)
 
     for t in range(n_dates):
-        active = pit_np[t] & (np.abs(sig_np[t]) > 1e-10)
-        if int(active.sum()) < 2:
-            # Flatten cleanly if fewer than 2 active signals
-            w_prev = np.zeros(n_all, dtype=float)
-            weights_all[t] = 0.0
-            continue
+        w_t, v_t, b_t = opt.step(t, w_prev)
+        weights_all[t] = w_prev = w_t
+        ex_ante_vol[t] = v_t
+        ex_ante_betas[t] = b_t
 
-        # Scheduled rebalance cadence (strictly causal): on off-schedule days, hold
-        # prior weights UNLESS a held position must exit (PIT exit or earnings blackout),
-        # in which case rebalance cleanly so dollar & factor neutrality never drift.
-        forced_exit = bool(np.any((np.abs(w_prev[:n_trad]) > 1e-10) & (~active)))
-        is_rebal_day = (
-            (cfg.rebalance_every_n_days <= 1)
-            or (t % cfg.rebalance_every_n_days == 0)
-            or (np.abs(w_prev).sum() < 1e-10)
-            or forced_exit
-        )
-        if not is_rebal_day:
-            w_hold = w_prev.copy()
-            weights_all[t] = w_hold
-            w_prev = w_hold
-            for fi, fname in enumerate(hedge_factors):
-                b_opt = float(w_hold[:n_trad] @ beta_tensor[t, :, fi])
-                b_etf = w_hold[all_assets.index(fname)] if fname in all_assets[n_trad:] else 0.0
-                ex_ante_betas[t, fi] = b_opt + b_etf
-            continue
-
-        # 1. Inverse-volatility scaled alpha
-        raw_w = np.where(active, sig_np[t] / vol_np[t], 0.0)
-
-        # 2. Dollar-neutral and factor-beta-neutral projection inside optics
-        w_opt = _project_dollar_and_beta_neutral(raw_w, beta_tensor[t], active)
-        gross_opt = float(np.abs(w_opt).sum())
-        if gross_opt < 1e-10:
-            w_prev = np.zeros(n_all, dtype=float)
-            weights_all[t] = 0.0
-            continue
-        w_opt = w_opt / gross_opt  # Normalize to unit gross before scaling
-
-        # 3. Single-name & supply-chain tier net exposure caps (proportional to unit gross)
-        max_name_unit = cfg.max_single_name_weight / max(cfg.max_gross_leverage * 0.5, 1.0)
-        for _ in range(3):
-            w_opt = np.clip(w_opt, -max_name_unit, max_name_unit)
-            # Enforce tier net cap
-            for grp_idx in tier_groups.values():
-                t_net = float(w_opt[grp_idx].sum())
-                cap_t = cfg.max_tier_net_weight / max(cfg.max_gross_leverage * 0.5, 1.0)
-                if abs(t_net) > cap_t and len(grp_idx) > 0:
-                    excess = t_net - np.sign(t_net) * cap_t
-                    act_grp = [i for i in grp_idx if active[i]]
-                    if act_grp:
-                        w_opt[act_grp] -= excess / len(act_grp)
-            # Re-center dollar neutrality over active names
-            act_idx = np.where(active)[0]
-            if len(act_idx) > 0:
-                w_opt[act_idx] -= w_opt[act_idx].mean()
-        w_opt = np.where(active, w_opt, 0.0)
-
-        # 4. Compute residual factor betas and optional ETF hedge leg
-        w_vec = np.zeros(n_all, dtype=float)
-        w_vec[:n_trad] = w_opt
-        if cfg.use_etf_hedge_leg and hedge_cols:
-            # Residual beta of optics leg to each hedge factor
-            for fi, fname in enumerate(hedge_factors):
-                if fname in all_assets[n_trad:]:
-                    h_pos = all_assets.index(fname)
-                    res_beta = float(w_opt @ beta_tensor[t, :, fi])
-                    # Hedge with opposite ETF weight, capped at 0.30 of unit optics gross
-                    w_vec[h_pos] = np.clip(-res_beta, -0.30, 0.30)
-
-        # 5. Strictly causal portfolio volatility targeting (shrunk trailing covariance)
-        start = max(0, t - L + 1)
-        win_ret = ret_all[start : t + 1, :]
-        # Fill missing pre-IPO entries in unused columns with 0
-        nz = np.where(np.abs(w_vec) > 1e-10)[0]
-        if len(nz) > 0 and win_ret.shape[0] >= 15:
-            sub_r = np.nan_to_num(win_ret[:, nz], nan=0.0)
-            cov = np.cov(sub_r, rowvar=False, ddof=1)
-            if cov.ndim == 0:
-                cov = np.array([[float(cov)]])
-            # Shrink 20% toward diagonal to guard against small-sample estimation error
-            diag_cov = np.diag(np.diag(cov))
-            cov_shrunk = 0.80 * cov + 0.20 * diag_cov
-            w_nz = w_vec[nz]
-            port_var = float(w_nz @ cov_shrunk @ w_nz)
-            ann_vol_unit = np.sqrt(max(port_var, 1e-10) * 252.0)
-        else:
-            ann_vol_unit = 0.15
-
-        scale = cfg.target_annual_vol / max(ann_vol_unit, 0.03)
-        gross_after = float(np.abs(w_vec).sum()) * scale
-        if gross_after > cfg.max_gross_leverage:
-            scale *= cfg.max_gross_leverage / gross_after
-
-        w_target = w_vec * scale
-
-        # Final hard clip on single-name optics weights
-        w_target[:n_trad] = np.clip(
-            w_target[:n_trad], -cfg.max_single_name_weight, cfg.max_single_name_weight
-        )
-
-        # 6. No-trade deadband: keep previous weight if delta < deadband AND still active
-        if cfg.rebalance_deadband > 0.0 and t > 0:
-            delta = np.abs(w_target - w_prev)
-            keep_prev = delta < cfg.rebalance_deadband
-            # Never hold onto an asset whose target is 0 (blackout or PIT exit)
-            force_zero = np.abs(w_target) < 1e-10
-            w_final = np.where(keep_prev & (~force_zero), w_prev, w_target)
-            # Re-verify gross leverage ceiling after deadband
-            g_fin = float(np.abs(w_final).sum())
-            if g_fin > cfg.max_gross_leverage:
-                w_final *= cfg.max_gross_leverage / g_fin
-        else:
-            w_final = w_target
-
-        weights_all[t] = w_final
-        w_prev = w_final
-
-        # Record causal ex-ante diagnostics
-        ex_ante_vol[t] = ann_vol_unit * scale
-        for fi, fname in enumerate(hedge_factors):
-            b_opt = float(w_final[:n_trad] @ beta_tensor[t, :, fi])
-            b_etf = w_final[all_assets.index(fname)] if fname in all_assets[n_trad:] else 0.0
-            ex_ante_betas[t, fi] = b_opt + b_etf
-
-    w_df = pd.DataFrame(weights_all, index=dates, columns=all_assets)
-    optics_df = w_df[tradable]
-    hedge_df = w_df[hedge_cols] if hedge_cols else pd.DataFrame(index=dates)
-
+    w_df = pd.DataFrame(weights_all, index=opt.dates, columns=opt.all_assets)
     return PortfolioConstructionResult(
         target_weights=w_df,
-        optics_weights=optics_df,
-        hedge_weights=hedge_df,
-        ex_ante_vol=pd.Series(ex_ante_vol, index=dates, name="ex_ante_vol"),
-        ex_ante_betas=pd.DataFrame(ex_ante_betas, index=dates, columns=hedge_factors),
+        optics_weights=w_df[opt.tradable],
+        hedge_weights=w_df[opt.hedge_cols] if opt.hedge_cols else pd.DataFrame(index=opt.dates),
+        ex_ante_vol=pd.Series(ex_ante_vol, index=opt.dates, name="ex_ante_vol"),
+        ex_ante_betas=pd.DataFrame(ex_ante_betas, index=opt.dates, columns=opt.hedge_factors),
         gross_leverage=w_df.abs().sum(axis=1).rename("gross_leverage"),
         net_exposure=w_df.sum(axis=1).rename("net_exposure"),
     )

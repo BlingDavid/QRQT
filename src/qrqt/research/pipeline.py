@@ -20,7 +20,7 @@ from qrqt.analytics import (
     plot_pnl_attribution_and_regimes,
     plot_universe_timeline_and_adv,
 )
-from qrqt.backtest import BacktestResult, run_backtest
+from qrqt.backtest import BacktestResult, run_backtest, run_closed_loop_backtest
 from qrqt.config import (
     ExperimentConfig,
     UniverseConfig,
@@ -37,6 +37,8 @@ from qrqt.signals import (
     apply_regime_and_event_overlay,
     generate_signal_suite,
 )
+from qrqt.signals.factor_model import l1_normalize
+from qrqt.signals.relative_value import compute_economic_rv_signal
 
 logger = logging.getLogger(__name__)
 
@@ -57,18 +59,15 @@ def _run_variant(
     dataset: MarketDataset,
     factor_betas: dict[str, pd.DataFrame],
     cfg: ExperimentConfig,
+    risk_scale: pd.Series | None = None,
 ) -> BacktestResult:
-    port = construct_portfolio_weights(
+    return run_closed_loop_backtest(
         signals=signal,
         dataset=dataset,
         factor_betas=factor_betas,
-        cfg=cfg.portfolio,
-    )
-    return run_backtest(
-        target_weights=port.target_weights,
-        dataset=dataset,
         port_cfg=cfg.portfolio,
         exec_cfg=cfg.execution,
+        risk_scale=risk_scale,
     )
 
 
@@ -79,17 +78,12 @@ def run_capacity_sweep(
     navs_m: list[float] | None = None,
 ) -> pd.DataFrame:
     """Measure net Sharpe and square-root impact drag across portfolio NAV scales."""
-    if navs_m is None:
-        navs_m = [1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0]
-
-    rows = []
     oos_start = pd.Timestamp(cfg.data.in_sample_end) + pd.Timedelta(days=1)
-    for nav_m in navs_m:
-        pc = cfg.portfolio.model_copy(deep=True)
-        pc.nav_usd = nav_m * 1e6
+    rows = []
+    for nav_m in navs_m or [1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0]:
+        pc = cfg.portfolio.model_copy(deep=True, update={"nav_usd": nav_m * 1e6})
         bt = run_backtest(target_weights, dataset, pc, cfg.execution)
-        m_full = compute_performance_metrics(bt)
-        m_oos = compute_performance_metrics(bt, start_date=oos_start)
+        m_full, m_oos = compute_performance_metrics(bt), compute_performance_metrics(bt, start_date=oos_start)
         rows.append(
             {
                 "nav_usd_m": nav_m,
@@ -104,37 +98,30 @@ def run_capacity_sweep(
 
 
 def compute_horizon_ic_table(
-    dataset: MarketDataset,
-    factor_residuals: pd.DataFrame,
-    in_sample_end: str,
+    dataset: MarketDataset, factor_residuals: pd.DataFrame, in_sample_end: str
 ) -> pd.DataFrame:
     """Measure overnight vs. intraday vs. multi-day cross-sectional IC of trailing residuals."""
     trad = [t for t in dataset.universe.tradable_tickers if t in factor_residuals.columns]
     resid = factor_residuals[trad].where(dataset.pit_mask[trad])
     is_cut = pd.Timestamp(in_sample_end)
-
-    fwd_on = dataset.overnight_returns[trad].shift(-1)
-    fwd_id = dataset.intraday_returns[trad].shift(-1)
-    fwd_10d = dataset.returns[trad].rolling(10).sum().shift(-10)
-    fwd_21d = dataset.returns[trad].rolling(21).sum().shift(-21)
+    fwds = {
+        "overnight_ic": dataset.overnight_returns[trad].shift(-1),
+        "intraday_ic": dataset.intraday_returns[trad].shift(-1),
+        "fwd_10d_ic": dataset.returns[trad].rolling(10).sum().shift(-10),
+        "fwd_21d_ic": dataset.returns[trad].rolling(21).sum().shift(-21),
+    }
 
     rows = []
-    for sample_lbl, mask in [
-        ("IS (<=2022)", resid.index <= is_cut),
-        ("OOS (2023+)", resid.index > is_cut),
-    ]:
+    for sample_lbl, mask in (("IS (<=2022)", resid.index <= is_cut), ("OOS (2023+)", resid.index > is_cut)):
         r_s = resid.loc[mask]
-        for lb in [1, 3, 5, 10, 21, 42, 63, 126]:
+        for lb in (1, 3, 5, 10, 21, 42, 63, 126):
             feat = r_s.rolling(lb, min_periods=max(1, lb // 2)).sum()
             feat = feat.sub(feat.mean(axis=1), axis=0)
             rows.append(
                 {
                     "sample": sample_lbl,
                     "lookback_d": lb,
-                    "overnight_ic": round(float(feat.corrwith(fwd_on.loc[mask], axis=1).mean()), 4),
-                    "intraday_ic": round(float(feat.corrwith(fwd_id.loc[mask], axis=1).mean()), 4),
-                    "fwd_10d_ic": round(float(feat.corrwith(fwd_10d.loc[mask], axis=1).mean()), 4),
-                    "fwd_21d_ic": round(float(feat.corrwith(fwd_21d.loc[mask], axis=1).mean()), 4),
+                    **{k: round(float(feat.corrwith(f.loc[mask], axis=1).mean()), 4) for k, f in fwds.items()},
                 }
             )
     return pd.DataFrame(rows)
@@ -147,42 +134,26 @@ def run_parameter_sensitivity(
     precomputed_ll: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Evaluate walk-forward stability across residual lookback and z-score windows."""
-    from qrqt.signals.relative_value import compute_economic_rv_signal
-
-    lookbacks = [15, 21, 30, 42, 63]
-    zwindows = [30, 42, 63, 84]
     oos_start = pd.Timestamp(cfg.data.in_sample_end) + pd.Timedelta(days=1)
-
     if precomputed_fm is None or precomputed_ll is None:
         base_suite = generate_signal_suite(dataset, cfg)
-        fm = base_suite.factor_model
-        ll_sig = base_suite.lead_lag_signal
+        fm, ll_sig = base_suite.factor_model, base_suite.lead_lag_signal
     else:
-        fm = precomputed_fm  # type: ignore[assignment]
-        ll_sig = precomputed_ll
+        fm, ll_sig = precomputed_fm, precomputed_ll  # type: ignore[assignment]
 
-    def _l1_norm(df: pd.DataFrame) -> pd.DataFrame:
-        denom = df.abs().sum(axis=1).replace(0.0, float("nan"))
-        return df.div(denom, axis=0).fillna(0.0)
-
-    ll_norm = _l1_norm(ll_sig)
-    w_rv = cfg.signals.blend_weights.relative_value
-    w_ll = cfg.signals.blend_weights.lead_lag
-
+    ll_norm = l1_normalize(ll_sig)
+    bw = cfg.signals.blend_weights
     rows = []
-    for lb in lookbacks:
-        for zw in zwindows:
+    for lb in (15, 21, 30, 42, 63):
+        for zw in (30, 42, 63, 84):
             c = cfg.model_copy(deep=True)
             c.signals.relative_value.residual_lookback = lb
             c.signals.relative_value.zscore_window = zw
             rv_out = compute_economic_rv_signal(dataset, fm.residuals, c.signals.relative_value)
-            blended = w_rv * _l1_norm(rv_out.signal) + w_ll * ll_norm
-            final_sig = apply_regime_and_event_overlay(
-                blended, dataset, c.signals.regime_overlay
-            ).filtered_signal
-            bt = _run_variant(final_sig, dataset, fm.betas, c)
-            m_full = compute_performance_metrics(bt)
-            m_oos = compute_performance_metrics(bt, start_date=oos_start)
+            blended = bw.relative_value * l1_normalize(rv_out.signal) + bw.lead_lag * ll_norm
+            ov = apply_regime_and_event_overlay(blended, dataset, c.signals.regime_overlay)
+            bt = _run_variant(ov.filtered_signal, dataset, fm.betas, c, risk_scale=ov.vix_scale)
+            m_full, m_oos = compute_performance_metrics(bt), compute_performance_metrics(bt, start_date=oos_start)
             rows.append(
                 {
                     "residual_lookback": lb,
@@ -203,100 +174,58 @@ def run_full_research_pipeline(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Run data ingestion, exploratory studies, strategy ablations, attribution, and charts."""
-    u_cfg = universe_cfg or load_universe_config()
-    e_cfg = exp_cfg or load_experiment_config()
+    u_cfg, e_cfg = universe_cfg or load_universe_config(), exp_cfg or load_experiment_config()
     out_dir = Path(reports_dir)
-    fig_dir = out_dir / "figures"
-    tbl_dir = out_dir / "tables"
+    fig_dir, tbl_dir = out_dir / "figures", out_dir / "tables"
     for d in (out_dir, fig_dir, tbl_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    logger.info("Loading market dataset...")
+    logger.info("Loading market dataset & generating strictly causal signal suite...")
     ds = fetch_or_load_dataset(u_cfg, e_cfg, force_refresh=force_refresh)
     summary_df = ds.universe.summary_table(ds.adj_close, ds.dollar_volume, ds.pit_mask)
-    summary_df.to_csv(tbl_dir / "universe_summary.csv", index=False)
-
-    logger.info("Generating strictly causal signal suite...")
     suite = generate_signal_suite(ds, e_cfg)
 
     # Exploratory Phase 2 research diagnostics
     logger.info("Running lead-lag, catalyst, and cointegration studies...")
     intraday_ll = analyze_intraday_lead_lag(
-        ds.intraday_close,
-        anchors=e_cfg.signals.lead_lag.anchors,
-        targets=[t for t in ds.universe.tradable_tickers if t != "AVGO"],
+        ds.intraday_close, e_cfg.signals.lead_lag.anchors, [t for t in ds.universe.tradable_tickers if t != "AVGO"]
     )
-    daily_ll = analyze_daily_lead_lag(
-        ds, suite.factor_model.residuals, anchors=e_cfg.signals.lead_lag.anchors
-    )
-    catalyst_ev = analyze_catalyst_event_study(
-        ds, suite.factor_model.residuals, catalysts=ds.universe.catalyst_tickers
-    )
+    daily_ll = analyze_daily_lead_lag(ds, suite.factor_model.residuals, e_cfg.signals.lead_lag.anchors)
+    catalyst_ev = analyze_catalyst_event_study(ds, suite.factor_model.residuals, ds.universe.catalyst_tickers)
     pairs_df = analyze_supply_chain_pairs(ds, ECONOMIC_PAIRS)
+    horizon_ic_df = compute_horizon_ic_table(ds, suite.factor_model.residuals, e_cfg.data.in_sample_end)
 
-    intraday_ll.to_csv(tbl_dir / "intraday_lead_lag.csv", index=False)
-    daily_ll.to_csv(tbl_dir / "daily_lead_lag.csv", index=False)
-    catalyst_ev.to_csv(tbl_dir / "catalyst_event_study.csv", index=False)
-    pairs_df.to_csv(tbl_dir / "cointegration_pairs.csv", index=False)
-    horizon_ic_df = compute_horizon_ic_table(
-        ds, suite.factor_model.residuals, e_cfg.data.in_sample_end
-    )
-    horizon_ic_df.to_csv(tbl_dir / "horizon_ic_decomposition.csv", index=False)
+    # Core strategy & ablation backtests (closed-loop QP on live drifted holdings + VIX risk scale)
+    logger.info("Running closed-loop strategy variants and execution ablations...")
+    vix_scale = suite.overlay.vix_scale
+    bt_primary_aggr = _run_variant(suite.final_signal, ds, suite.factor_model.betas, e_cfg, risk_scale=vix_scale)
 
-    # Core Strategy & Ablation Backtests
-    logger.info("Running strategy variants and execution ablations...")
-    port_primary = construct_portfolio_weights(
-        suite.final_signal, ds, suite.factor_model.betas, e_cfg.portfolio
-    )
-    bt_primary_aggr = run_backtest(
-        port_primary.target_weights, ds, e_cfg.portfolio, e_cfg.execution
-    )
-
-    # Variant B: Passive Limit Execution
     cfg_pass = e_cfg.model_copy(deep=True)
     cfg_pass.execution.execution_mode = "passive"
-    bt_primary_pass = run_backtest(
-        port_primary.target_weights, ds, cfg_pass.portfolio, cfg_pass.execution
-    )
+    bt_primary_pass = _run_variant(suite.final_signal, ds, suite.factor_model.betas, cfg_pass, risk_scale=vix_scale)
 
-    # Variant C: Next-Day VWAP Execution
     cfg_vwap = e_cfg.model_copy(deep=True)
     cfg_vwap.execution.fill_price_mode = "next_vwap"
-    bt_primary_vwap = run_backtest(
-        port_primary.target_weights, ds, cfg_vwap.portfolio, cfg_vwap.execution
-    )
+    bt_primary_vwap = _run_variant(suite.final_signal, ds, suite.factor_model.betas, cfg_vwap, risk_scale=vix_scale)
 
-    # Variant D: Pure Economic Supply-Chain RV (with overlay)
-    rv_overlay = apply_regime_and_event_overlay(
-        suite.rv_output.signal, ds, e_cfg.signals.regime_overlay
-    ).filtered_signal
-    bt_econ_rv = _run_variant(rv_overlay, ds, suite.factor_model.betas, e_cfg)
+    def _with_overlay(sig: pd.DataFrame) -> BacktestResult:
+        ov = apply_regime_and_event_overlay(sig, ds, e_cfg.signals.regime_overlay)
+        return _run_variant(ov.filtered_signal, ds, suite.factor_model.betas, e_cfg, risk_scale=ov.vix_scale)
 
-    # Variant E: Pure Lead-Lag Shock Propagation (with overlay)
-    ll_overlay = apply_regime_and_event_overlay(
-        suite.lead_lag_signal, ds, e_cfg.signals.regime_overlay
-    ).filtered_signal
-    bt_lead_lag = _run_variant(ll_overlay, ds, suite.factor_model.betas, e_cfg)
+    bt_econ_rv = _with_overlay(suite.rv_output.signal)
+    bt_lead_lag = _with_overlay(suite.lead_lag_signal)
+    bt_pca = _with_overlay(suite.pca_signal)
+    bt_no_overlay = _run_variant(suite.blended_raw_signal, ds, suite.factor_model.betas, e_cfg, risk_scale=None)
 
-    # Variant F: Pure Statistical PCA Benchmark (with same overlay & portfolio engine)
-    pca_overlay = apply_regime_and_event_overlay(
-        suite.pca_signal, ds, e_cfg.signals.regime_overlay
-    ).filtered_signal
-    bt_pca = _run_variant(pca_overlay, ds, suite.factor_model.betas, e_cfg)
-
-    # Variant G: Primary WITHOUT Regime/Earnings Overlay (ablation)
-    bt_no_overlay = _run_variant(suite.blended_raw_signal, ds, suite.factor_model.betas, e_cfg)
-
-    # Variant H: Rolling OLS Factor Model (instead of Kalman)
     cfg_ols = e_cfg.model_copy(deep=True)
     cfg_ols.signals.factor_model.method = "ols"
     suite_ols = generate_signal_suite(ds, cfg_ols)
-    bt_ols = _run_variant(suite_ols.final_signal, ds, suite_ols.factor_model.betas, cfg_ols)
+    bt_ols = _run_variant(
+        suite_ols.final_signal, ds, suite_ols.factor_model.betas, cfg_ols, risk_scale=suite_ols.overlay.vix_scale
+    )
 
-    # Compile unified comparison table (Full, IS, OOS)
     is_end = e_cfg.data.in_sample_end
     oos_start = (pd.Timestamp(is_end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-
     variants: dict[str, BacktestResult] = {
         "Blended (Primary, Aggr Open)": bt_primary_aggr,
         "Blended (Passive Limit Sim)": bt_primary_pass,
@@ -332,76 +261,56 @@ def run_full_research_pipeline(
             }
         )
     comparison_df = pd.DataFrame(comp_rows)
-    comparison_df.to_csv(tbl_dir / "strategy_comparison.csv", index=False)
 
-    # PnL Attribution & Regime Splits on Primary Strategy
     attribution = compute_pnl_attribution(bt_primary_aggr, ds)
-    attribution["by_asset"].to_csv(tbl_dir / "pnl_by_asset.csv", index=False)  # type: ignore[union-attr]
-    attribution["by_tier"].to_csv(tbl_dir / "pnl_by_tier.csv", index=False)  # type: ignore[union-attr]
-
     regime_df = compute_regime_and_catalyst_splits(bt_primary_aggr, ds, in_sample_end=is_end)
-    regime_df.to_csv(tbl_dir / "regime_splits.csv", index=False)
 
-    # Capacity & Parameter Sensitivity
     logger.info("Running capacity sweep and parameter sensitivity grid...")
+    port_primary = construct_portfolio_weights(
+        suite.final_signal, ds, suite.factor_model.betas, e_cfg.portfolio, risk_scale=vix_scale
+    )
     capacity_df = run_capacity_sweep(port_primary.target_weights, ds, e_cfg)
-    capacity_df.to_csv(tbl_dir / "capacity_sweep.csv", index=False)
+    sensitivity_df = run_parameter_sensitivity(ds, e_cfg, suite.factor_model, suite.lead_lag_signal)
 
-    sensitivity_df = run_parameter_sensitivity(ds, e_cfg)
-    sensitivity_df.to_csv(tbl_dir / "parameter_sensitivity.csv", index=False)
+    # Persist CSV tables
+    for fname, df in (
+        ("universe_summary.csv", summary_df),
+        ("intraday_lead_lag.csv", intraday_ll),
+        ("daily_lead_lag.csv", daily_ll),
+        ("catalyst_event_study.csv", catalyst_ev),
+        ("cointegration_pairs.csv", pairs_df),
+        ("horizon_ic_decomposition.csv", horizon_ic_df),
+        ("strategy_comparison.csv", comparison_df),
+        ("pnl_by_asset.csv", attribution["by_asset"]),
+        ("pnl_by_tier.csv", attribution["by_tier"]),
+        ("regime_splits.csv", regime_df),
+        ("capacity_sweep.csv", capacity_df),
+        ("parameter_sensitivity.csv", sensitivity_df),
+    ):
+        df.to_csv(tbl_dir / fname, index=False)
 
-    # Generate all 6 publication-grade charts
+    # Render all 6 publication-grade charts
     logger.info("Rendering publication charts to %s...", fig_dir)
-    plot_universe_timeline_and_adv(
-        ds, summary_df, fig_dir / "01_universe_timeline_and_tiers.png"
-    )
-    plot_lead_lag_analysis(
-        intraday_ll, daily_ll, catalyst_ev, fig_dir / "02_lead_lag_analysis.png"
-    )
-    plot_cointegration_and_rv_comparison(
-        ds,
-        suite.rv_output.ou_halflife,
-        bt_econ_rv,
-        bt_pca,
-        is_end,
-        fig_dir / "03_cointegration_and_rv_spreads.png",
-    )
-    plot_backtest_execution_comparison(
-        bt_primary_aggr,
-        bt_primary_pass,
-        bt_primary_vwap,
-        bt_no_overlay,
-        is_end,
-        fig_dir / "04_backtest_gross_vs_net_and_execution.png",
-    )
-    plot_pnl_attribution_and_regimes(
-        attribution, regime_df, fig_dir / "05_pnl_attribution_and_regimes.png"
-    )
-    plot_capacity_and_sensitivity(
-        capacity_df, sensitivity_df, fig_dir / "06_capacity_and_sensitivity.png"
-    )
+    plot_universe_timeline_and_adv(ds, summary_df, fig_dir / "01_universe_timeline_and_tiers.png")
+    plot_lead_lag_analysis(intraday_ll, daily_ll, catalyst_ev, fig_dir / "02_lead_lag_analysis.png")
+    plot_cointegration_and_rv_comparison(ds, suite.rv_output.ou_halflife, bt_econ_rv, bt_pca, is_end, fig_dir / "03_cointegration_and_rv_spreads.png")
+    plot_backtest_execution_comparison(bt_primary_aggr, bt_primary_pass, bt_primary_vwap, bt_no_overlay, is_end, fig_dir / "04_backtest_gross_vs_net_and_execution.png")
+    plot_pnl_attribution_and_regimes(attribution, regime_df, fig_dir / "05_pnl_attribution_and_regimes.png")
+    plot_capacity_and_sensitivity(capacity_df, sensitivity_df, fig_dir / "06_capacity_and_sensitivity.png")
 
-    # Persist machine-readable summary JSON for report verification
-    primary_metrics = compute_performance_metrics(bt_primary_aggr)
-    primary_is = compute_performance_metrics(bt_primary_aggr, end_date=is_end)
-    primary_oos = compute_performance_metrics(bt_primary_aggr, start_date=oos_start)
     summary_payload = {
-        "date_range": [
-            ds.adj_close.index.min().strftime("%Y-%m-%d"),
-            ds.adj_close.index.max().strftime("%Y-%m-%d"),
-        ],
+        "date_range": [ds.adj_close.index.min().strftime("%Y-%m-%d"), ds.adj_close.index.max().strftime("%Y-%m-%d")],
         "in_sample_end": is_end,
-        "primary_full": primary_metrics,
-        "primary_is": primary_is,
-        "primary_oos": primary_oos,
+        "primary_full": compute_performance_metrics(bt_primary_aggr),
+        "primary_is": compute_performance_metrics(bt_primary_aggr, end_date=is_end),
+        "primary_oos": compute_performance_metrics(bt_primary_aggr, start_date=oos_start),
         "attribution_waterfall": attribution["waterfall"],
         "attribution_factor_betas": attribution["factor_betas"],
         "attribution_factor_tstats": attribution["factor_tstats"],
         "attribution_alpha_tstat": attribution["alpha_tstat"],
         "attribution_factor_r2": attribution["factor_r2"],
     }
-    with (tbl_dir / "summary_metrics.json").open("w", encoding="utf-8") as fh:
-        json.dump(summary_payload, fh, indent=2)
+    (tbl_dir / "summary_metrics.json").write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
 
     return {
         "dataset": ds,
