@@ -1,9 +1,9 @@
 pair,economic_link,n_days,ols_beta,kalman_beta_end,kalman_beta_std,adf_pval_ols,adf_pval_kalman,ou_halflife_ols_d,ou_halflife_kalman_d
-COHR/LITE,Optical Transceivers & EML Lasers,2188,0.715,0.705,0.078,0.1142,0.0,133.4,3.3
-FN/COHR,Contract Mfg <-> Transceiver Customer,2126,0.973,0.536,0.098,0.2163,0.0,201.5,2.9
-FN/LITE,Contract Mfg <-> Optical Peer,2126,0.634,0.519,0.099,0.3138,0.0,356.3,2.6
-CRDO/MRVL,Optical DSP / SerDes Peers,1067,1.716,0.886,0.16,0.3958,0.0,113.9,2.9
-CRDO/ALAB,AI Rack High-Speed Interconnects,625,1.024,0.693,0.058,0.0665,0.0,26.1,2.7
-ANET/CIEN,AI Ethernet Switching <-> Coherent Optical,2188,0.961,0.68,0.125,0.6719,0.0,500.4,3.2
-COHR/SMH,Transceivers <-> Semi Benchmark,2188,0.751,1.148,0.063,0.4201,0.0,184.3,2.5
-FN/SMH,Contract Mfg <-> Semi Benchmark,2126,1.03,0.909,0.047,0.0089,0.0,63.6,2.3
+COHR/LITE,Optical Transceivers & EML Lasers,2196,0.715,0.702,0.078,0.1126,0.0,132.3,3.3
+FN/COHR,Contract Mfg <-> Transceiver Customer,2134,0.969,0.546,0.098,0.1997,0.0,197.5,2.9
+FN/LITE,Contract Mfg <-> Optical Peer,2134,0.632,0.525,0.099,0.3094,0.0,353.5,2.6
+CRDO/MRVL,Optical DSP / SerDes Peers,1075,1.705,0.876,0.16,0.4003,0.0,115.8,2.9
+CRDO/ALAB,AI Rack High-Speed Interconnects,633,1.017,0.685,0.059,0.0821,0.0,28.0,2.7
+ANET/CIEN,AI Ethernet Switching <-> Coherent Optical,2196,0.964,0.699,0.125,0.6966,0.0,524.9,3.2
+COHR/SMH,Transceivers <-> Semi Benchmark,2196,0.755,1.149,0.064,0.3959,0.0,179.3,2.4
+FN/SMH,Contract Mfg <-> Semi Benchmark,2134,1.029,0.918,0.047,0.0084,0.0,63.4,2.3

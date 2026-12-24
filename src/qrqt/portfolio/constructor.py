@@ -36,11 +36,15 @@ def _project_box_tier_gross(
     z = np.clip(z, lb, ub)
     if tier_groups:
         for _ in range(3):
+            changed = False
             for grp in tier_groups:
                 net = float(z[grp].sum())
                 if abs(net) > tier_cap:
                     z[grp] -= (net - np.sign(net) * tier_cap) / len(grp)
                     z = np.clip(z, lb, ub)
+                    changed = True
+            if not changed:
+                break
     gross = float(np.abs(z).sum())
     if gross > max_gross and gross > 1e-12:
         z = z * (max_gross / gross)
@@ -73,25 +77,24 @@ def _solve_cost_aware_qp(
     kkt[:n, n:] = A.T
     kkt[n:, :n] = A
     kkt[n:, n:] = -1e-9 * np.eye(m)
-    kkt_inv = np.linalg.inv(kkt)
+    kkt_nn = np.linalg.inv(kkt)[:n, :n]
 
     w = np.clip(w_prev.copy(), lb, ub)
     z = w.copy()
     u = np.zeros(n, dtype=float)
-    rhs = np.zeros(n + m, dtype=float)
     thresh = cost_vec / rho
+    rho_sq = rho * rho
 
     for _ in range(max_iters):
-        rhs[:n] = alpha + rho * (z - u)
-        w = (kkt_inv @ rhs)[:n]
+        w = kkt_nn @ (alpha + rho * (z - u))
         d = (w + u) - w_prev
         z_prox = w_prev + np.sign(d) * np.maximum(np.abs(d) - thresh, 0.0)
         z_new = _project_box_tier_gross(z_prox, lb, ub, tier_groups, tier_cap, max_gross)
-        r_primal = float(np.linalg.norm(w - z_new))
-        r_dual = rho * float(np.linalg.norm(z_new - z))
+        dw = w - z_new
+        dz = z_new - z
         z = z_new
-        u += w - z
-        if r_primal < 1e-6 and r_dual < 1e-6:
+        u += dw
+        if float(np.dot(dw, dw)) < 1e-12 and rho_sq * float(np.dot(dz, dz)) < 1e-12:
             break
 
     return z
@@ -265,9 +268,9 @@ class DailyPortfolioOptimizer:
         ]
         local_tiers = [g for g in local_tiers if len(g) > 0]
 
-        # Scale L1 spread cost into annualized objective units (tc_aversion controls turnover discipline)
-        # Note: objective uses annualized variance (252x daily); scale per-trade cost to match expected hold horizon
-        cost_vec = cfg.tc_aversion * self.cost_dec[t, act_all] * (252.0 / 15.0)
+        # Objective is normalized by risk aversion lambda = 1 / eff_target_vol (since alpha_cal targets eff_target_vol).
+        # Scale annualized L1 spread cost by the same 1 / lambda = eff_target_vol so alpha and TC share identical units.
+        cost_vec = cfg.tc_aversion * self.cost_dec[t, act_all] * (252.0 / 15.0) * eff_target_vol
         w_prev_act = w_prev[act_all]
 
         w_act = _solve_cost_aware_qp(
